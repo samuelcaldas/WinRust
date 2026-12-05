@@ -488,30 +488,32 @@ fn set_brightness(v: i32) {
 }
 
 /// Runs `f` for every Wi-Fi adapter with one open WLAN handle.
-unsafe fn for_each_wlan(mut f: impl FnMut(HANDLE, &windows_sys::core::GUID)) {
+unsafe fn for_each_wlan(mut f: impl FnMut(&crate::wlan::WlanApi, HANDLE, &windows_sys::core::GUID)) {
+    let Some(w) = crate::wlan::api() else { return };
     let (mut h, mut ver) = (null_mut(), 0u32);
-    if WlanOpenHandle(2, null(), &mut ver, &mut h) != 0 {
+    if (w.open_handle)(2, null(), &mut ver, &mut h) != 0 {
         return;
     }
     let mut list: *mut WLAN_INTERFACE_INFO_LIST = null_mut();
-    if WlanEnumInterfaces(h, null(), &mut list) == 0 {
+    if (w.enum_interfaces)(h, null(), &mut list) == 0 && !list.is_null() {
         let l = &*list;
         for i in 0..l.dwNumberOfItems as usize {
-            f(h, &(*l.InterfaceInfo.as_ptr().add(i)).InterfaceGuid);
+            f(w, h, &(*l.InterfaceInfo.as_ptr().add(i)).InterfaceGuid);
         }
-        WlanFreeMemory(list as *const _);
+        (w.free_memory)(list as *const _);
     }
-    WlanCloseHandle(h, null());
+    (w.close_handle)(h, null());
 }
 
 /// Runs `f` with an open WLAN handle for the adapter `g`.
-unsafe fn with_iface<T>(g: &windows_sys::core::GUID, f: impl FnOnce(HANDLE, &windows_sys::core::GUID) -> T) -> Option<T> {
+unsafe fn with_iface<T>(g: &windows_sys::core::GUID, f: impl FnOnce(&crate::wlan::WlanApi, HANDLE, &windows_sys::core::GUID) -> T) -> Option<T> {
+    let w = crate::wlan::api()?;
     let (mut h, mut ver) = (null_mut(), 0u32);
-    if WlanOpenHandle(2, null(), &mut ver, &mut h) != 0 {
+    if (w.open_handle)(2, null(), &mut ver, &mut h) != 0 {
         return None;
     }
-    let r = f(h, g);
-    WlanCloseHandle(h, null());
+    let r = f(w, h, g);
+    (w.close_handle)(h, null());
     Some(r)
 }
 
@@ -519,13 +521,13 @@ unsafe fn with_iface<T>(g: &windows_sys::core::GUID, f: impl FnOnce(HANDLE, &win
 /// Windows 11 24H2 hides the networks around while location access is off for desktop apps (#279).
 static NO_ACCESS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
-unsafe fn read_one(h: HANDLE, g: &windows_sys::core::GUID) -> (Vec<Net>, Option<Conn>) {
+unsafe fn read_one(w: &crate::wlan::WlanApi, h: HANDLE, g: &windows_sys::core::GUID) -> (Vec<Net>, Option<Conn>) {
     {
         let mut out: Vec<Net> = Vec::new();
         let mut list: *mut WLAN_AVAILABLE_NETWORK_LIST = null_mut();
-        let err = WlanGetAvailableNetworkList(h, g, 0, null(), &mut list);
+        let err = (w.get_available_network_list)(h, g, 0, null(), &mut list);
         NO_ACCESS.store(err == ERROR_ACCESS_DENIED, Relaxed);
-        if err == 0 {
+        if err == 0 && !list.is_null() {
             let l = &*list;
             for i in 0..l.dwNumberOfItems as usize {
                 let n = &*l.Network.as_ptr().add(i);
@@ -541,16 +543,16 @@ unsafe fn read_one(h: HANDLE, g: &windows_sys::core::GUID) -> (Vec<Net>, Option<
                     None => out.push(net),
                 }
             }
-            WlanFreeMemory(list as *const _);
+            (w.free_memory)(list as *const _);
         }
         out.sort_by_key(|n| (!n.connected, -n.q));
         let (mut size, mut data) = (0u32, null_mut());
-        let conn = (WlanQueryInterface(h, g, wlan_intf_opcode_current_connection, null(), &mut size, &mut data, null_mut()) == 0).then(|| {
+        let conn = ((w.query_interface)(h, g, wlan_intf_opcode_current_connection, null(), &mut size, &mut data, null_mut()) == 0).then(|| {
             let at = &*(data as *const WLAN_CONNECTION_ATTRIBUTES);
             let a = &at.wlanAssociationAttributes;
             let ssid = String::from_utf8_lossy(&a.dot11Ssid.ucSSID[..a.dot11Ssid.uSSIDLength as usize]).to_string();
             let c = Conn { ssid, auth: at.wlanSecurityAttributes.dot11AuthAlgorithm as i32, q: a.wlanSignalQuality as i32, rx: a.ulRxRate / 1000, tx: a.ulTxRate / 1000, phy: phy_name(a.dot11PhyType as i32) };
-            WlanFreeMemory(data);
+            (w.free_memory)(data);
             c
         });
         // the network we are on can be missing from the scan list (hidden / not rescanned yet): show it anyway
@@ -570,8 +572,8 @@ unsafe fn read_one(h: HANDLE, g: &windows_sys::core::GUID) -> (Vec<Net>, Option<
 unsafe fn read_nets() {
     let mut nets: Vec<Net> = vec![];
     let mut conn: Option<Conn> = None;
-    for_each_wlan(|h, g| {
-        let (o, c) = read_one(h, g);
+    for_each_wlan(|w, h, g| {
+        let (o, c) = read_one(w, h, g);
         for n in o {
             // one entry per network: the adapter that is connected to it, else the one with the better signal
             match nets.iter_mut().find(|x| x.ssid == n.ssid) {
@@ -611,16 +613,16 @@ unsafe fn forget(ssid: &str) {
     let Some(p) = NETS.with_borrow(|n| n.iter().find(|n| n.ssid == ssid).and_then(|n| n.profile.clone())) else { return };
     let w = wide(&p);
     let mut ok = false;
-    for_each_wlan(|h, g| ok |= WlanDeleteProfile(h, g, w.as_ptr(), null()) == 0);
+    for_each_wlan(|wlan, h, g| ok |= (wlan.delete_profile)(h, g, w.as_ptr(), null()) == 0);
     NOTE.set(if ok { tf!("Сеть «{ssid}» забыта", "Forgot “{ssid}”", ja: "「{ssid}」を削除しました", pt: "“{ssid}” esquecida", zh: "已忘记“{ssid}”") } else { tf!("Не удалось забыть «{ssid}»", "Could not forget “{ssid}”", ja: "「{ssid}」を削除できませんでした", pt: "Não foi possível esquecer “{ssid}”", zh: "无法忘记“{ssid}”") });
     read_nets();
 }
 
 unsafe fn wifi_connect(profile: &str, g: &windows_sys::core::GUID) {
     let p = wide(profile);
-    with_iface(g, |h, g| {
+    with_iface(g, |w, h, g| {
         let params = WLAN_CONNECTION_PARAMETERS { wlanConnectionMode: wlan_connection_mode_profile, strProfile: p.as_ptr(), pDot11Ssid: null_mut(), pDesiredBssidList: null_mut(), dot11BssType: dot11_BSS_type_any, dwFlags: 0 };
-        WlanConnect(h, g, &params, null());
+        (w.connect)(h, g, &params, null());
     });
 }
 
@@ -645,7 +647,7 @@ unsafe fn wifi_join(n: &Net, pass: &str) {
     let xml = format!("<?xml version=\"1.0\"?><WLANProfile xmlns=\"http://www.microsoft.com/networking/WLAN/profile/v1\"><name>{name}</name><SSIDConfig><SSID><name>{name}</name></SSID></SSIDConfig><connectionType>ESS</connectionType><connectionMode>auto</connectionMode><MSM><security>{sec}</security></MSM></WLANProfile>");
     let x = wide(&xml);
     let mut reason = 0u32;
-    let ok = with_iface(&n.g, |h, g| WlanSetProfile(h, g, 0, x.as_ptr(), null(), 1, null_mut(), &mut reason) == 0).unwrap_or(false);
+    let ok = with_iface(&n.g, |w, h, g| (w.set_profile)(h, g, 0, x.as_ptr(), null(), 1, null_mut(), &mut reason) == 0).unwrap_or(false);
     if ok {
         wifi_connect(&n.ssid, &n.g);
         start_connecting(&n.ssid);
@@ -1179,7 +1181,7 @@ pub fn toggle(k: Kind) {
         CAL.set((t.wYear as i32, t.wMonth as i32));
         match k {
             Kind::Wifi => {
-                for_each_wlan(|h, g| _ = WlanScan(h, g, null(), null(), null()));
+                for_each_wlan(|w, h, g| _ = (w.scan)(h, g, null(), null(), null()));
                 read_nets();
             }
             Kind::Quick => {
@@ -1244,9 +1246,9 @@ unsafe fn wifi_radio(on: bool) {
 
 /// The adapter's own software radio switch (the fallback): it cannot undo what Windows' radio manager switched off.
 unsafe fn wifi_radio_wlan(on: bool) {
-    for_each_wlan(|h, g| {
+    for_each_wlan(|w, h, g| {
         let s = WLAN_PHY_RADIO_STATE { dwPhyIndex: 0, dot11SoftwareRadioState: if on { dot11_radio_state_on } else { dot11_radio_state_off }, dot11HardwareRadioState: dot11_radio_state_on };
-        WlanSetInterface(h, g, wlan_intf_opcode_radio_state, size_of::<WLAN_PHY_RADIO_STATE>() as u32, &s as *const _ as *const _, null());
+        (w.set_interface)(h, g, wlan_intf_opcode_radio_state, size_of::<WLAN_PHY_RADIO_STATE>() as u32, &s as *const _ as *const _, null());
     });
 }
 
@@ -1420,7 +1422,7 @@ unsafe fn run_act(a: Act, rect: RECT, x: i32) {
             }
         }
         Act::NetOff => {
-            for_each_wlan(|h, g| _ = WlanDisconnect(h, g, null()));
+            for_each_wlan(|w, h, g| _ = (w.disconnect)(h, g, null()));
             NOTE.set(t!("Отключено", "Disconnected", ja: "切断", pt: "Desconectado", zh: "已断开").into());
         }
         Act::Ctx(j) => {

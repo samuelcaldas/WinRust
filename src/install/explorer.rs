@@ -38,6 +38,7 @@ const MISSING_AUTO_RESTART_BACKUP: Tr = Tr(
     "未备份 AutoRestartShell；已保留当前值",
 );
 pub(crate) const RX_SWITCH: &str = r"HKCU\Software\rs-shell";
+pub(crate) static NO_OVERLAY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 pub(crate) const RX_FOLDERS: [&str; 3] = [r"HKCU\Software\Classes\Directory\shell\open", r"HKCU\Software\Classes\Folder\shell\open", r"HKCU\Software\Classes\Drive\shell\open"];
 
 // The original DWORDs are saved in the installer's HKLM state key before changing them.
@@ -401,37 +402,48 @@ pub(crate) fn rx_install() -> Result<(), String> {
             run("reg", &["add", &c, "/ve", "/t", "REG_SZ", "/d", &format!("\"{}\" \"%1\"", fm.display()), "/f"])?;
             run("reg", &["add", &c, "/v", "DelegateExecute", "/t", "REG_SZ", "/d", "", "/f"])?;
         }
-        // A logon task starts the overlay right at sign-in; Explorer runs the Run key only after its own startup delay (~20 s of
-        // plain Windows on screen). Limited run level: the shell side must never run elevated. Fallback: the Run key.
-        let task = format!("{} Register-ScheduledTask -TaskName rs-overlay -Force -Action (New-ScheduledTaskAction -Execute '{}' -Argument '--overlay') -Trigger (New-ScheduledTaskTrigger -AtLogOn -User $u) -Principal (New-ScheduledTaskPrincipal -UserId $u -LogonType Interactive -RunLevel Limited) -Settings (New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -ExecutionTimeLimit ([TimeSpan]::Zero)) | Out-Null", task_user(), sh.display());
-        let task_ok = run("powershell", &["-NoProfile", "-Command", &task]).is_ok();
-        if task_ok {
+        let skip_overlay = NO_OVERLAY.load(std::sync::atomic::Ordering::Relaxed) || !i18n::proc::is_stock_explorer();
+        if skip_overlay {
+            let _ = run("schtasks", &["/delete", "/tn", "rs-overlay", "/f"]);
             let _ = run("reg", &["delete", RUN_KEY, "/v", "rs-overlay", "/f"]);
+            let _ = run("reg", &["delete", RX_SWITCH, "/f"]);
+            let _ = fs::remove_file(rx_lnk());
         } else {
-            WARN.lock().unwrap().push(t!("задача rs-overlay не создана: запуск через Run, с задержкой Windows", "rs-overlay task was not created: it starts via Run, with a Windows startup delay", ja: "rs-overlay タスクを作成できませんでした: Windows の起動遅延付きで Run 経由で起動します", pt: "a tarefa rs-overlay não foi criada: ela inicia pelo Run, com o atraso de inicialização do Windows", zh: "rs-overlay 计划任务未创建：它将通过 Run 启动，会有 Windows 启动延迟").into());
-            run("reg", &["add", RUN_KEY, "/v", "rs-overlay", "/t", "REG_SZ", "/d", &format!("\"{}\" --overlay", sh.display()), "/f"])?;
+            // A logon task starts the overlay right at sign-in; Explorer runs the Run key only after its own startup delay (~20 s of
+            // plain Windows on screen). Limited run level: the shell side must never run elevated. Fallback: the Run key.
+            let task = format!("{} Register-ScheduledTask -TaskName rs-overlay -Force -Action (New-ScheduledTaskAction -Execute '{}' -Argument '--overlay') -Trigger (New-ScheduledTaskTrigger -AtLogOn -User $u) -Principal (New-ScheduledTaskPrincipal -UserId $u -LogonType Interactive -RunLevel Limited) -Settings (New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -ExecutionTimeLimit ([TimeSpan]::Zero)) | Out-Null", task_user(), sh.display());
+            let task_ok = run("powershell", &["-NoProfile", "-Command", &task]).is_ok();
+            if task_ok {
+                let _ = run("reg", &["delete", RUN_KEY, "/v", "rs-overlay", "/f"]);
+            } else {
+                WARN.lock().unwrap().push(t!("задача rs-overlay не создана: запуск через Run, с задержкой Windows", "rs-overlay task was not created: it starts via Run, with a Windows startup delay", ja: "rs-overlay タスクを作成できませんでした: Windows の起動遅延付きで Run 経由で起動します", pt: "a tarefa rs-overlay não foi criada: ela inicia pelo Run, com o atraso de inicialização do Windows", zh: "rs-overlay 计划任务未创建：它将通过 Run 启动，会有 Windows 启动延迟").into());
+                run("reg", &["add", RUN_KEY, "/v", "rs-overlay", "/t", "REG_SZ", "/d", &format!("\"{}\" --overlay", sh.display()), "/f"])?;
+            }
+            run("reg", &["add", RX_SWITCH, "/v", "ReplaceExplorer", "/t", "REG_DWORD", "/d", "1", "/f"])?;
+            if first_setup || has_snapshot {
+                trim_write(AUTO_RESTART_SHELL.target, 0)?;
+            } else {
+                WARN.lock().unwrap().push(MISSING_AUTO_RESTART_BACKUP.get().into());
+            }
+            if first_setup {
+                apply_service_trim();
+                remove_dword(RX_SETUP_PENDING)?;
+            }
+            // Start it now, with the user's normal token. The logon task does exactly that (the user's limited token, --overlay);
+            // `explorer.exe <shortcut>` is only the fallback: with Explorer not the shell it shows "File system error
+            // (-2147219195)" instead of opening the shortcut.
+            let lnk = rx_lnk();
+            let _ = fs::create_dir_all(lnk.parent().unwrap());
+            soft(t!("overlay не запущен сейчас: он стартует при следующем входе", "overlay is not running now: it starts at the next logon", ja: "オーバーレイは現在動作していません: 次回のログオン時に起動します", pt: "o overlay não está em execução agora: ele inicia no próximo logon", zh: "rs-overlay 当前未运行：它会在下次登录时启动"), shortcut(&lnk, &sh, "--overlay"));
+            if !(task_ok && run("schtasks", &["/run", "/tn", "rs-overlay"]).is_ok()) {
+                let _ = Command::new("explorer.exe").arg(&lnk).spawn();
+            }
         }
-        run("reg", &["add", RX_SWITCH, "/v", "ReplaceExplorer", "/t", "REG_DWORD", "/d", "1", "/f"])?;
-        if first_setup || has_snapshot {
-            trim_write(AUTO_RESTART_SHELL.target, 0)?;
-        } else {
-            WARN.lock().unwrap().push(MISSING_AUTO_RESTART_BACKUP.get().into());
-        }
-        if first_setup {
-            apply_service_trim();
-            remove_dword(RX_SETUP_PENDING)?;
+        if skip_overlay && first_setup {
+            let _ = remove_dword(RX_SETUP_PENDING);
         }
         // the bar's Start panel and the search list Start Menu shortcuts only: without one rust-explorer has no entry (and no icon) there
         soft(t!("ярлык «Rust Explorer» в меню Пуск не создан", "Start menu shortcut 'Rust Explorer' was not created", ja: "スタート メニューのショートカット「Rust Explorer」を作成できませんでした", pt: "O atalho 'Rust Explorer' do menu Iniciar não foi criado", zh: "开始菜单快捷方式「Rust Explorer」未创建"), shortcut(&start_lnk("Rust Explorer"), &fm, ""));
-        // Start it now, with the user's normal token. The logon task does exactly that (the user's limited token, --overlay);
-        // `explorer.exe <shortcut>` is only the fallback: with Explorer not the shell it shows "File system error
-        // (-2147219195)" instead of opening the shortcut.
-        let lnk = rx_lnk();
-        let _ = fs::create_dir_all(lnk.parent().unwrap());
-        soft(t!("overlay не запущен сейчас: он стартует при следующем входе", "overlay is not running now: it starts at the next logon", ja: "オーバーレイは現在動作していません: 次回のログオン時に起動します", pt: "o overlay não está em execução agora: ele inicia no próximo logon", zh: "rs-overlay 当前未运行：它会在下次登录时启动"), shortcut(&lnk, &sh, "--overlay"));
-        if !(task_ok && run("schtasks", &["/run", "/tn", "rs-overlay"]).is_ok()) {
-            let _ = Command::new("explorer.exe").arg(&lnk).spawn();
-        }
         Ok(())
     })
 }
@@ -463,7 +475,9 @@ pub(crate) fn rx_uninstall() -> Result<(), String> {
     for n in ["rs-shell.exe", "rust-explorer.exe"] {
         let _ = run("taskkill", &["/f", "/im", n]);
     }
-    let _ = run("powershell", &["-NoProfile", "-Command", r#"if (-not (Get-CimInstance Win32_Process -Filter "Name='explorer.exe'" | Where-Object { $_.CommandLine -match '(?i)explorer\.exe"?(\s+/NoUACCheck)?\s*$' })) { runas /trustlevel:0x20000 C:\Windows\explorer.exe }"#]);
+    if i18n::proc::is_stock_explorer() {
+        let _ = run("powershell", &["-NoProfile", "-Command", r#"if (-not (Get-CimInstance Win32_Process -Filter "Name='explorer.exe'" | Where-Object { $_.CommandLine -match '(?i)explorer\.exe"?(\s+/NoUACCheck)?\s*$' })) { runas /trustlevel:0x20000 C:\Windows\explorer.exe }"#]);
+    }
     // Hand back the shell even on a failed import. Keep the executable and every export for retry.
     folder_restore?;
     let _ = fs::remove_file(rx_lnk());

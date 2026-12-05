@@ -14,6 +14,10 @@ name = "install-selection"
 path = "src/selection.rs"
 
 [[test]]
+name = "install-session"
+path = "src/install/session/resolve.rs"
+
+[[test]]
 name = "update-manifest"
 path = "src/update/manifest.rs"
 [[test]]

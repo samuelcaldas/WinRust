@@ -33,8 +33,9 @@ mod settings;
 mod second; // a bar on every other monitor
 mod notif; // notifications under the calendar
 mod thumbs;
+mod wlan;
 mod wmi;
-use {tray::*, status::*, run::*, shot::*, lang::*, settings::*};
+use {tray::*, status::*, run::*, shot::*, lang::*, settings::*, wlan::*};
 use windows::{
     Win32::{
         Media::Audio::{Endpoints::IAudioEndpointVolume, IMMDeviceEnumerator, MMDeviceEnumerator, eConsole, eRender},
@@ -55,7 +56,6 @@ use windows_sys::Win32::{
             GdipCreatePen1, GdipDeletePen, GdipDrawArc, GdipDrawLine, GdipFillEllipse, GdipSetPenEndCap, GdipSetPenStartCap, GpPen, LineCapRound, UnitPixel,
         },
     },
-    NetworkManagement::WiFi::*,
     System::{
         LibraryLoader::{GetModuleHandleW, GetProcAddress, LoadLibraryW},
         Power::{GetSystemPowerStatus, SYSTEM_POWER_STATUS},
@@ -1135,6 +1135,45 @@ fn expand_env(s: &str) -> String {
         }
     }
     out
+}
+
+/// Resolved `.lnk` shortcut properties.
+#[derive(Default, Clone, Debug, PartialEq, Eq)]
+struct LnkDetails {
+    target: String,
+    args: String,
+    workdir: String,
+}
+
+unsafe fn lnk_details(lnk: &[u16]) -> LnkDetails {
+    (|| -> Option<LnkDetails> {
+        let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+        let sl: IShellLinkW = CoCreateInstance(&ShellLink, None, CLSCTX_INPROC_SERVER).ok()?;
+        sl.cast::<IPersistFile>().ok()?.Load(PCWSTR(lnk.as_ptr()), STGM(0)).ok()?;
+        let mut b = [0u16; 520];
+        let target = if sl.GetPath(&mut b, null_mut(), 0).is_ok() {
+            let n = b.iter().position(|&c| c == 0).unwrap_or(b.len());
+            expand_env(&String::from_utf16_lossy(&b[..n]))
+        } else {
+            String::new()
+        };
+        let mut ab = [0u16; 1024];
+        let args = if sl.GetArguments(&mut ab).is_ok() {
+            let n = ab.iter().position(|&c| c == 0).unwrap_or(ab.len());
+            String::from_utf16_lossy(&ab[..n])
+        } else {
+            String::new()
+        };
+        let mut wb = [0u16; 520];
+        let workdir = if sl.GetWorkingDirectory(&mut wb).is_ok() {
+            let n = wb.iter().position(|&c| c == 0).unwrap_or(wb.len());
+            expand_env(&String::from_utf16_lossy(&wb[..n]))
+        } else {
+            String::new()
+        };
+        Some(LnkDetails { target, args, workdir })
+    })()
+    .unwrap_or_default()
 }
 
 /// Target exe of a shortcut (lower-case), "" if it has none (e.g. Store apps).
@@ -2880,40 +2919,130 @@ unsafe fn activate_app(aumid: &str) -> bool {
         .is_ok()
 }
 
+fn is_web_url(s: &str) -> bool {
+    let low = s.trim().to_ascii_lowercase();
+    low.starts_with("http://") || low.starts_with("https://")
+}
+
+fn is_shell_folder_target(s: &str) -> bool {
+    let low = s.trim().to_ascii_lowercase();
+    low == "shell:mycomputerfolder" || low.starts_with("::{") || low.starts_with("/select,")
+}
+
+/// Opens a folder/drive/selection in `rust-explorer.exe` (unelevated) on Server Core or when installed,
+/// otherwise falls back to stock `explorer.exe`.
+unsafe fn open_folder(target: &str) {
+    let trimmed = target.trim();
+    if let Some(rx) = winrust_common::file_manager() {
+        let arg = if trimmed.eq_ignore_ascii_case("shell:MyComputerFolder") || trimmed.starts_with("::{") {
+            String::new()
+        } else if trimmed.starts_with("/select,") {
+            trimmed.to_string()
+        } else {
+            format!("\"{trimmed}\"")
+        };
+        if winrust_common::launch::program_with_args(&rx.to_string_lossy(), &arg, None) {
+            return;
+        }
+    }
+    if winrust_common::proc::is_stock_explorer() {
+        let _ = Command::new("explorer.exe").arg(trimmed).spawn();
+    }
+}
+
+/// Opens a URL or non-executable file unelevated without invoking replaced `explorer.exe` or leaking admin rights.
+unsafe fn open_unelevated_shell(target: &str) {
+    let clean = target.trim().replace('"', "");
+    if clean.is_empty() {
+        return;
+    }
+    if is_web_url(&clean) || !winrust_common::proc::is_stock_explorer() {
+        let cmd = format!("cmd.exe /c start \"\" \"{clean}\"");
+        if !winrust_common::launch::as_session_user_cmd(&cmd, None) {
+            let _ = Command::new("cmd.exe").args(["/c", "start", "", &clean]).creation_flags(NO_WINDOW).spawn();
+        }
+        return;
+    }
+    if Command::new("explorer.exe").arg(&clean).spawn().is_err() {
+        let cmd = format!("cmd.exe /c start \"\" \"{clean}\"");
+        let _ = winrust_common::launch::as_session_user_cmd(&cmd, None);
+    }
+}
+
 /// Opens a file, shortcut, URI or program with the desktop user's normal token: the bar itself may run elevated (see the
 /// launcher), and everything started from it must not inherit that.
 unsafe fn open(path: &[u16]) {
     let n = path.iter().position(|&c| c == 0).unwrap_or(path.len());
     let p = String::from_utf16_lossy(&path[..n]);
+    let p_trimmed = p.trim();
+    if p_trimmed.is_empty() {
+        return;
+    }
+    let low = p_trimmed.to_ascii_lowercase();
     // the bar never takes the foreground (WS_EX_NOACTIVATE), so what it starts (via explorer / runas) may not come to the
     // front either; it did get the click, which lets it hand that right on (#207)
     AllowSetForegroundWindow(u32::MAX); // ASFW_ANY
-    if p.to_lowercase().ends_with(".lnk") {
-        bump(&p);
+    if low.ends_with(".lnk") {
+        bump(p_trimmed);
     }
-    if p.to_lowercase().starts_with("ms-settings:") {
-        return winrust_common::settings::open(&p); // needs Explorer as shell: it is started for the time Settings is open
+    if low.starts_with("ms-settings:") {
+        return winrust_common::settings::open(p_trimmed); // needs Explorer as shell: it is started for the time Settings is open
     }
     // Store (MSIX) apps: by app id through the activation manager. A path into the protected package folder ("no app
     // associated") and shell:AppsFolder via explorer ("class not registered" when Explorer is not the shell) both fail.
-    let aumid = if p.to_lowercase().starts_with(r"shell:appsfolder\") { Some(p[r"shell:appsfolder\".len()..].to_string()) } else { msix_app_id(&p) };
+    let aumid = if low.starts_with(r"shell:appsfolder\") { Some(p_trimmed[r"shell:appsfolder\".len()..].to_string()) } else { msix_app_id(p_trimmed) };
     if aumid.is_some_and(|id| activate_app(&id)) {
         return;
     }
+    // Resolve .lnk via IShellLinkW so executables, arguments, working directories, folders, and URLs launch unelevated
+    // without passing .lnk paths to a replaced explorer.exe or falling back to raw elevated ShellExecuteW.
+    if low.ends_with(".lnk") {
+        let d = lnk_details(path);
+        if !d.target.is_empty() {
+            let wd = (!d.workdir.is_empty()).then_some(d.workdir.as_str());
+            if winrust_common::launch::is_program(&d.target) {
+                winrust_common::launch::program_with_args(&d.target, &d.args, wd);
+                return;
+            }
+            if std::path::Path::new(&d.target).is_dir() {
+                open_folder(&d.target);
+                return;
+            }
+            if is_web_url(&d.target) {
+                open_unelevated_shell(&d.target);
+                return;
+            }
+            open_unelevated_shell(&d.target);
+            return;
+        }
+        // Shell-target shortcuts with no GetPath target (e.g. File Explorer pin whose icon is %windir%\explorer.exe)
+        let lt = lnk_target(path);
+        if lt.ends_with("explorer.exe") {
+            open_folder("shell:MyComputerFolder");
+            return;
+        }
+        if !winrust_common::proc::is_stock_explorer() {
+            return;
+        }
+    }
     // A program is a path to Explorer, and Explorer is not the shell on a WinRust machine: `explorer.exe wt.exe` only
     // opens a folder window, so the Win+X "Terminal" item showed the file manager and a task manager never started.
-    if winrust_common::launch::is_program(&p) {
-        winrust_common::launch::program(&p);
+    if winrust_common::launch::is_program(p_trimmed) {
+        winrust_common::launch::program(p_trimmed);
         return;
     }
-    // Everything else through explorer.exe: it hands paths, shortcuts, shell addresses and URIs to the shell with the
-    // desktop user's normal token. ShellExecuteW from here would inherit this bar's admin rights, and an elevated app
-    // cannot receive files dragged in from normal windows (UIPI), and PrtSc / Win+Shift+S (ms-screenclip:) do not work
-    // when started elevated. With an argument and no explorer shell running, explorer.exe hands the target to its COM
-    // host and does not become a shell or raise a taskbar.
-    if Command::new("explorer.exe").arg(&p).spawn().is_err() {
-        ShellExecuteW(null_mut(), wide("open").as_ptr(), wide(&p).as_ptr(), null(), null(), SW_SHOWNORMAL);
+    if is_web_url(p_trimmed) {
+        open_unelevated_shell(p_trimmed);
+        return;
     }
+    if std::path::Path::new(p_trimmed).is_dir() || is_shell_folder_target(p_trimmed) {
+        open_folder(p_trimmed);
+        return;
+    }
+    if low.starts_with("shell:") && !winrust_common::proc::is_stock_explorer() {
+        return;
+    }
+    open_unelevated_shell(p_trimmed);
 }
 
 /// Starts the disk cleaner (rs-du, installed next to the task manager) elevated: it reads the raw volume.
@@ -4240,5 +4369,16 @@ mod restore_rect_tests {
         assert!(clamp_rect(&mut n, work));
         assert_eq!((n.left, n.top, n.right, n.bottom), (0, 0, 1920, 1040));
         assert!(!clamp_rect(&mut n, work));
+    }
+
+    #[test]
+    fn open_target_classifiers_match_urls_and_shell_folders() {
+        assert!(super::is_web_url("https://example.com"));
+        assert!(super::is_web_url(" HTTP://localhost:8080 "));
+        assert!(!super::is_web_url(r"C:\Windows\notepad.exe"));
+        assert!(super::is_shell_folder_target("shell:MyComputerFolder"));
+        assert!(super::is_shell_folder_target("::{20D04FE0-3AEA-1069-A2D8-08002B30309D}"));
+        assert!(super::is_shell_folder_target(r#"/select,"C:\file.txt""#));
+        assert!(!super::is_shell_folder_target(r"C:\Users"));
     }
 }

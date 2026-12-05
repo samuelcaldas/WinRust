@@ -54,7 +54,9 @@ pub fn run() {
     loop {
         thread::sleep(Duration::from_secs(5));
         let (bar, tray) = unsafe { (FindWindowW(wide("topbar").as_ptr(), std::ptr::null()), FindWindowW(wide("Shell_TrayWnd").as_ptr(), std::ptr::null())) };
-        let broke = broken(!bar.is_null(), !tray.is_null(), !tray.is_null() && unsafe { IsWindowVisible(tray) } != 0);
+        // On Server Core without stock explorer.exe / ShellAppRuntime.exe, never treat Shell_TrayWnd as a stock Explorer taskbar.
+        let has_stock = winrust_common::proc::is_stock_explorer();
+        let broke = has_stock && broken(!bar.is_null(), !tray.is_null(), !tray.is_null() && unsafe { IsWindowVisible(tray) } != 0);
         if g.step(!bar.is_null(), broke) == Act::Recover {
             if let Ok(exe) = std::env::current_exe() {
                 let topbar = exe.with_file_name("topbar.exe");

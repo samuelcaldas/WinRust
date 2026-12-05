@@ -2,17 +2,62 @@
 //! night light and the list of installed programs. Only documented Win32 calls; nothing here runs a shell.
 use crate::sys::{self, wide};
 use std::{
+    ffi::c_void,
     path::Path,
     ptr::{null, null_mut},
-    sync::atomic::{AtomicU64, Ordering::Relaxed},
+    sync::{OnceLock, atomic::{AtomicU64, Ordering::Relaxed}},
     time::{Duration, SystemTime},
 };
 use windows_sys::Win32::{
     Foundation::*,
-    NetworkManagement::Rras::*,
+    NetworkManagement::Rras::{
+        ERROR_AUTHENTICATION_FAILURE, ERROR_BUFFER_TOO_SMALL, HRASCONN, RASCONNW,
+        RASDIALEXTENSIONS, RASDIALPARAMSW, RASENTRYNAMEW,
+    },
     Networking::WinInet::{INTERNET_OPTION_REFRESH, INTERNET_OPTION_SETTINGS_CHANGED, InternetSetOptionW},
-    System::Registry::{HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE},
+    System::{
+        LibraryLoader::{GetProcAddress, LoadLibraryW},
+        Registry::{HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE},
+    },
 };
+
+struct RasApi {
+    enum_entries: unsafe extern "system" fn(*const u16, *const u16, *mut RASENTRYNAMEW, *mut u32, *mut u32) -> u32,
+    enum_connections: unsafe extern "system" fn(*mut RASCONNW, *mut u32, *mut u32) -> u32,
+    get_error_string: unsafe extern "system" fn(u32, *mut u16, u32) -> u32,
+    get_entry_dial_params: unsafe extern "system" fn(*const u16, *mut RASDIALPARAMSW, *mut i32) -> u32,
+    dial: unsafe extern "system" fn(*const RASDIALEXTENSIONS, *const u16, *const RASDIALPARAMSW, u32, *const c_void, *mut HRASCONN) -> u32,
+    hang_up: unsafe extern "system" fn(HRASCONN) -> u32,
+}
+
+unsafe fn ras_proc<T>(m: HMODULE, name: &core::ffi::CStr) -> Option<T> {
+    let p = unsafe { GetProcAddress(m, name.as_ptr().cast()) }?;
+    Some(unsafe { std::mem::transmute_copy(&p) })
+}
+
+impl RasApi {
+    unsafe fn load() -> Option<Self> {
+        let dll = wide("rasapi32.dll");
+        let m = unsafe { LoadLibraryW(dll.as_ptr()) };
+        if m.is_null() {
+            return None;
+        }
+        Some(Self {
+            enum_entries: unsafe { ras_proc(m, c"RasEnumEntriesW") }?,
+            enum_connections: unsafe { ras_proc(m, c"RasEnumConnectionsW") }?,
+            get_error_string: unsafe { ras_proc(m, c"RasGetErrorStringW") }?,
+            get_entry_dial_params: unsafe { ras_proc(m, c"RasGetEntryDialParamsW") }?,
+            dial: unsafe { ras_proc(m, c"RasDialW") }?,
+            hang_up: unsafe { ras_proc(m, c"RasHangUpW") }?,
+        })
+    }
+}
+
+static RAS_API: OnceLock<Option<RasApi>> = OnceLock::new();
+
+fn ras() -> Option<&'static RasApi> {
+    RAS_API.get_or_init(|| unsafe { RasApi::load() }).as_ref()
+}
 
 fn utf16(s: &[u16]) -> String {
     String::from_utf16_lossy(&s[..s.iter().position(|&c| c == 0).unwrap_or(s.len())])
@@ -71,17 +116,18 @@ fn user_pbk() -> Option<String> {
     p.is_file().then(|| p.to_string_lossy().into_owned())
 }
 
-fn entries(pbk: Option<&str>) -> Vec<String> {
+fn entries_with(api: Option<&'static RasApi>, pbk: Option<&str>) -> Vec<String> {
+    let Some(r) = api else { return vec![] };
     let w = pbk.map(wide);
     let (mut cb, mut n) = (size_of::<RASENTRYNAMEW>() as u32, 0u32);
     let mut v: Vec<RASENTRYNAMEW> = vec![unsafe { std::mem::zeroed() }; 1];
     v[0].dwSize = cb;
     let ptr = |w: &Option<Vec<u16>>| w.as_ref().map_or(null(), |w| w.as_ptr());
-    let mut rc = unsafe { RasEnumEntriesW(null(), ptr(&w), v.as_mut_ptr(), &mut cb, &mut n) };
+    let mut rc = unsafe { (r.enum_entries)(null(), ptr(&w), v.as_mut_ptr(), &mut cb, &mut n) };
     if rc == ERROR_BUFFER_TOO_SMALL {
         v = vec![unsafe { std::mem::zeroed() }; cb as usize / size_of::<RASENTRYNAMEW>() + 1];
         v.iter_mut().for_each(|e| e.dwSize = size_of::<RASENTRYNAMEW>() as u32);
-        rc = unsafe { RasEnumEntriesW(null(), ptr(&w), v.as_mut_ptr(), &mut cb, &mut n) };
+        rc = unsafe { (r.enum_entries)(null(), ptr(&w), v.as_mut_ptr(), &mut cb, &mut n) };
     }
     if rc != 0 {
         return vec![];
@@ -89,15 +135,20 @@ fn entries(pbk: Option<&str>) -> Vec<String> {
     v.iter().take(n as usize).map(|e| utf16(&e.szEntryName)).collect()
 }
 
-fn active() -> Vec<(String, HRASCONN)> {
+fn entries(pbk: Option<&str>) -> Vec<String> {
+    entries_with(ras(), pbk)
+}
+
+fn active_with(api: Option<&'static RasApi>) -> Vec<(String, HRASCONN)> {
+    let Some(r) = api else { return vec![] };
     let (mut cb, mut n) = (size_of::<RASCONNW>() as u32, 0u32);
     let mut v: Vec<RASCONNW> = vec![unsafe { std::mem::zeroed() }; 1];
     v[0].dwSize = cb;
-    let mut rc = unsafe { RasEnumConnectionsW(v.as_mut_ptr(), &mut cb, &mut n) };
+    let mut rc = unsafe { (r.enum_connections)(v.as_mut_ptr(), &mut cb, &mut n) };
     if rc == ERROR_BUFFER_TOO_SMALL {
         v = vec![unsafe { std::mem::zeroed() }; cb as usize / size_of::<RASCONNW>() + 1];
         v.iter_mut().for_each(|e| e.dwSize = size_of::<RASCONNW>() as u32);
-        rc = unsafe { RasEnumConnectionsW(v.as_mut_ptr(), &mut cb, &mut n) };
+        rc = unsafe { (r.enum_connections)(v.as_mut_ptr(), &mut cb, &mut n) };
     }
     if rc != 0 {
         return vec![];
@@ -105,8 +156,15 @@ fn active() -> Vec<(String, HRASCONN)> {
     v.iter().take(n as usize).map(|c| (utf16(&c.szEntryName), c.hrasconn)).collect()
 }
 
+fn active() -> Vec<(String, HRASCONN)> {
+    active_with(ras())
+}
+
 /// The VPN profiles of this PC (Settings' VPN list and the classic ones) and whether each is connected.
 pub fn vpns() -> Vec<Vpn> {
+    if ras().is_none() {
+        return vec![];
+    }
     let on = active();
     let mut out: Vec<Vpn> = vec![];
     for (pbk, names) in [(None, entries(None)), (user_pbk(), user_pbk().map_or(vec![], |p| entries(Some(&p))))] {
@@ -119,19 +177,28 @@ pub fn vpns() -> Vec<Vpn> {
     out
 }
 
-pub fn ras_error(code: u32) -> String {
-    let mut buf = [0u16; 256];
-    if unsafe { RasGetErrorStringW(code, buf.as_mut_ptr(), buf.len() as u32) } == 0 {
-        let s = utf16(&buf);
-        if !s.is_empty() {
-            return s;
+fn ras_error_with(api: Option<&'static RasApi>, code: u32) -> String {
+    if let Some(r) = api {
+        let mut buf = [0u16; 256];
+        if unsafe { (r.get_error_string)(code, buf.as_mut_ptr(), buf.len() as u32) } == 0 {
+            let s = utf16(&buf);
+            if !s.is_empty() {
+                return s;
+            }
         }
     }
     tf!("код {}", "code {}", ja: "コード {}", pt: "código {}", zh: "代码 {}", code)
 }
 
+pub fn ras_error(code: u32) -> String {
+    ras_error_with(ras(), code)
+}
+
 /// Dials a profile with the credentials Windows saved for it. Blocks until it is up or has failed: call from a thread.
-pub fn dial(name: &str, pbk: Option<&str>) -> Result<(), String> {
+fn dial_with(api: Option<&'static RasApi>, name: &str, pbk: Option<&str>) -> Result<(), String> {
+    let Some(r) = api else {
+        return Err(t!("Служба VPN недоступна", "VPN service unavailable", ja: "VPN サービスを利用できません", pt: "Serviço VPN indisponível", zh: "VPN 服务不可用").into());
+    };
     unsafe {
         let mut p: RASDIALPARAMSW = std::mem::zeroed();
         p.dwSize = size_of::<RASDIALPARAMSW>() as u32;
@@ -141,27 +208,36 @@ pub fn dial(name: &str, pbk: Option<&str>) -> Result<(), String> {
         let w = pbk.map(wide);
         let wp = w.as_ref().map_or(null(), |w| w.as_ptr());
         let mut saved = 0;
-        let rc = RasGetEntryDialParamsW(wp, &mut p, &mut saved);
+        let rc = (r.get_entry_dial_params)(wp, &mut p, &mut saved);
         if rc != 0 {
-            return Err(ras_error(rc));
+            return Err(ras_error_with(Some(r), rc));
         }
         let mut h: HRASCONN = null_mut();
-        let rc = RasDialW(null(), wp, &p, 0, null(), &mut h);
+        let rc = (r.dial)(null(), wp, &p, 0, null(), &mut h);
         p.szPassword.fill(0);
         if rc != 0 {
             if !h.is_null() {
-                RasHangUpW(h);
+                (r.hang_up)(h);
             }
-            return Err(if rc == ERROR_AUTHENTICATION_FAILURE as u32 || saved == 0 { t!("Нет сохранённого пароля: введите его один раз в параметрах VPN Windows", "No saved password: enter it once in Windows' VPN settings", ja: "保存されたパスワードがありません。Windows の VPN 設定で一度入力してください", pt: "Nenhuma senha salva: digite-a uma vez nas configurações de VPN do Windows", zh: "没有保存的密码：请先在 Windows 的 VPN 设置中输入一次").into() } else { ras_error(rc) });
+            return Err(if rc == ERROR_AUTHENTICATION_FAILURE as u32 || saved == 0 { t!("Нет сохранённого пароля: введите его один раз в параметрах VPN Windows", "No saved password: enter it once in Windows' VPN settings", ja: "保存されたパスワードがありません。Windows の VPN 設定で一度入力してください", pt: "Nenhuma senha salva: digite-a uma vez nas configurações de VPN do Windows", zh: "没有保存的密码：请先在 Windows 的 VPN 设置中输入一次").into() } else { ras_error_with(Some(r), rc) });
         }
         Ok(())
     }
 }
 
+pub fn dial(name: &str, pbk: Option<&str>) -> Result<(), String> {
+    dial_with(ras(), name, pbk)
+}
+
 /// Hangs up the connection of that profile.
+fn hang_up_with(api: Option<&'static RasApi>, name: &str) -> bool {
+    let Some(r) = api else { return false };
+    let Some((_, h)) = active_with(Some(r)).into_iter().find(|c| c.0 == name) else { return false };
+    unsafe { (r.hang_up)(h) == 0 }
+}
+
 pub fn hang_up(name: &str) -> bool {
-    let Some((_, h)) = active().into_iter().find(|c| c.0 == name) else { return false };
-    unsafe { RasHangUpW(h) == 0 }
+    hang_up_with(ras(), name)
 }
 
 // ---- disk cleanup ----
@@ -433,6 +509,15 @@ mod tests {
         assert_eq!(clean_dir(&d, Duration::ZERO), (15, 2));
         assert_eq!(std::fs::read_dir(&d).unwrap().count(), 0);
         std::fs::remove_dir(&d).unwrap();
+    }
+
+    #[test]
+    fn missing_rasapi32_falls_back_gracefully() {
+        assert!(entries_with(None, None).is_empty());
+        assert!(active_with(None).is_empty());
+        assert!(!hang_up_with(None, "corp"));
+        assert!(dial_with(None, "corp", None).is_err());
+        assert_eq!(ras_error_with(None, 77), "код 77");
     }
 }
 

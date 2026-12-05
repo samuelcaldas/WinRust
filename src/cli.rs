@@ -41,6 +41,9 @@ pub(crate) fn cli(args: &[String]) -> i32 {
             skip = false;
         } else if a == "--yes" || a.starts_with("--lang=") {
             continue;
+        } else if a == "--no-overlay" {
+            NO_OVERLAY.store(true, Relaxed);
+            continue;
         } else if a == "--lang" {
             skip = true;
         } else {

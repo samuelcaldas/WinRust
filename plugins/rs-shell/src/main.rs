@@ -184,8 +184,52 @@ fn log(msg: &str) {
     if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(dir.join("log.txt")) { let _ = writeln!(f, "[{t}] {msg}"); }
 }
 
+/// Acquires `Local\rs-shell-single` so Winlogon\Shell and `--overlay` never race on topbar/desktop startup.
+fn acquire_single_instance() -> Option<windows_sys::Win32::Foundation::HANDLE> {
+    use windows_sys::Win32::{
+        Foundation::{CloseHandle, ERROR_ALREADY_EXISTS, GetLastError},
+        System::Threading::CreateMutexW,
+    };
+    unsafe {
+        let h = CreateMutexW(ptr::null(), 0, wide(r"Local\rs-shell-single").as_ptr());
+        if h.is_null() {
+            return None;
+        }
+        if GetLastError() == ERROR_ALREADY_EXISTS {
+            CloseHandle(h);
+            return None;
+        }
+        Some(h)
+    }
+}
+
+/// Safe fallback when topbar keeps dying: never spawn replaced `explorer.exe` (`WinFile.exe`/`rust-explorer.exe`) as a fake taskbar.
+fn fallback_shell(restore_explorer: bool) {
+    let _ = quiet(find_exe("topbar.exe")).arg("--restore").creation_flags(NO_WINDOW).status();
+    if winrust_common::proc::is_stock_explorer() {
+        if restore_explorer {
+            start_shell_explorer();
+        } else {
+            let _ = quiet("explorer.exe").spawn();
+        }
+        return;
+    }
+    let winxshell = PathBuf::from(std::env::var("ProgramFiles").unwrap_or_else(|_| r"C:\Program Files".into()))
+        .join(r"WinXShell\WinXShell.exe");
+    if winxshell.is_file() {
+        log(&format!("fallback: starting {}", winxshell.display()));
+        let _ = quiet(winxshell).arg("-winpe").spawn();
+    } else {
+        log("fallback: stock explorer.exe absent on Server Core; exiting cleanly");
+    }
+}
+
 fn run_shell() {
     unsafe { windows_sys::Win32::System::Console::FreeConsole() };
+    let Some(_single) = acquire_single_instance() else {
+        log("run_shell: another rs-shell instance is already active; exiting");
+        return;
+    };
     log("start");
     start_app_runtime();
     watch_stray_windows(); // Explorer is gone here: keep its dialogs (the "open this file" chooser) on screen (#191)
@@ -243,9 +287,8 @@ fn supervise() {
             if since.elapsed() > Duration::from_secs(120) { (starts, since) = (0, Instant::now()); }
             starts += 1;
             if starts > 3 || quiet(find_exe("topbar.exe")).spawn().is_err() {
-                // topbar will not stay up: hand the session to explorer so the user is never left with nothing
-                let _ = quiet(find_exe("topbar.exe")).arg("--restore").creation_flags(NO_WINDOW).status();
-                let _ = quiet("explorer.exe").spawn();
+                // topbar will not stay up: restore stock explorer or WinXShell on Server Core
+                fallback_shell(false);
                 std::process::exit(0);
             }
             misses = 0;
@@ -349,6 +392,10 @@ fn start_shell_explorer() {
 
 fn overlay() {
     unsafe { windows_sys::Win32::System::Console::FreeConsole() };
+    let Some(_single) = acquire_single_instance() else {
+        log("overlay: another rs-shell instance is already active; exiting");
+        return;
+    };
     let replace = replace_on();
     log(&format!("overlay start (replace explorer: {replace})"));
     if replace { watch_stray_windows(); } // Explorer is ended below: keep its dialogs on screen (#191)
@@ -412,10 +459,9 @@ fn overlay_watch(replace: bool, desktop: PathBuf, up: impl Fn() -> bool) {
         if misses < 2 { continue; }
         starts += 1;
         if starts > 3 || quiet(find_exe("topbar.exe")).spawn().is_err() {
-            // the bar will not stay up: give the system's taskbar (and, if we ended it, Explorer) back and stop
-            let _ = quiet(find_exe("topbar.exe")).arg("--restore").creation_flags(NO_WINDOW).status();
-            if replace { start_shell_explorer(); }
-            log("overlay: topbar keeps dying, system shell restored");
+            // the bar will not stay up: give the system's taskbar (or WinXShell on Server Core) back and stop
+            fallback_shell(replace);
+            log("overlay: topbar keeps dying, fallback completed");
             return;
         }
         misses = 0;

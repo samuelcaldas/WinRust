@@ -4,11 +4,89 @@
 //! Every Wi-Fi adapter is used (a network is listed once, with the adapter that sees it best). 802.1X networks (WPA/WPA2-Enterprise,
 //! PEAP with MSCHAPv2: user name and password) get a profile with the credentials stored for the user.
 // shortcut: PEAP-MSCHAPv2 only; EAP-TLS (certificates) is not offered. The server certificate is checked against the trusted roots.
-use std::ptr::{null, null_mut};
+use std::{
+    ffi::c_void,
+    ptr::{null, null_mut},
+    sync::OnceLock,
+};
 use windows_sys::{
-    Win32::{Foundation::*, NetworkManagement::WiFi::*, UI::WindowsAndMessaging::PostMessageW},
+    Win32::{
+        Foundation::*,
+        NetworkManagement::WiFi::{
+            DOT11_AUTH_ALGO_80211_OPEN, DOT11_AUTH_ALGO_80211_SHARED_KEY, DOT11_AUTH_ALGO_OWE,
+            DOT11_AUTH_ALGO_RSNA, DOT11_AUTH_ALGO_RSNA_PSK, DOT11_AUTH_ALGO_WPA,
+            DOT11_AUTH_ALGO_WPA_PSK, DOT11_AUTH_ALGO_WPA3_SAE, DOT11_CIPHER_ALGO_CCMP,
+            DOT11_CIPHER_ALGO_NONE, DOT11_CIPHER_ALGO_TKIP, DOT11_CIPHER_ALGO_WEP,
+            DOT11_CIPHER_ALGO_WEP40, DOT11_CIPHER_ALGO_WEP104, L2_NOTIFICATION_DATA,
+            WLAN_API_VERSION_2_0, WLAN_AVAILABLE_NETWORK_CONNECTED,
+            WLAN_AVAILABLE_NETWORK_HAS_PROFILE, WLAN_AVAILABLE_NETWORK_LIST,
+            WLAN_CONNECTION_NOTIFICATION_DATA, WLAN_CONNECTION_PARAMETERS,
+            WLAN_INTERFACE_INFO_LIST, WLAN_NOTIFICATION_SOURCE_ACM, WLAN_RADIO_STATE,
+            dot11_BSS_type_infrastructure, dot11_radio_state_on, wlan_connection_mode_profile,
+            wlan_intf_opcode_radio_state, wlan_notification_acm_connection_complete,
+            wlan_notification_acm_disconnected, wlan_notification_acm_interface_arrival,
+            wlan_notification_acm_interface_removal, wlan_notification_acm_scan_complete,
+            wlan_notification_acm_scan_fail,
+        },
+        System::LibraryLoader::{GetProcAddress, LoadLibraryW},
+        UI::WindowsAndMessaging::PostMessageW,
+    },
     core::GUID,
 };
+
+struct WlanApi {
+    open_handle: unsafe extern "system" fn(u32, *const c_void, *mut u32, *mut HANDLE) -> u32,
+    close_handle: unsafe extern "system" fn(HANDLE, *const c_void) -> u32,
+    enum_interfaces: unsafe extern "system" fn(HANDLE, *const c_void, *mut *mut WLAN_INTERFACE_INFO_LIST) -> u32,
+    free_memory: unsafe extern "system" fn(*const c_void),
+    scan: unsafe extern "system" fn(HANDLE, *const GUID, *const c_void, *const c_void, *const c_void) -> u32,
+    get_available_network_list: unsafe extern "system" fn(HANDLE, *const GUID, u32, *const c_void, *mut *mut WLAN_AVAILABLE_NETWORK_LIST) -> u32,
+    query_interface: unsafe extern "system" fn(HANDLE, *const GUID, i32, *const c_void, *mut u32, *mut *mut c_void, *mut i32) -> u32,
+    connect: unsafe extern "system" fn(HANDLE, *const GUID, *const WLAN_CONNECTION_PARAMETERS, *const c_void) -> u32,
+    disconnect: unsafe extern "system" fn(HANDLE, *const GUID, *const c_void) -> u32,
+    delete_profile: unsafe extern "system" fn(HANDLE, *const GUID, *const u16, *const c_void) -> u32,
+    reason_code_to_string: unsafe extern "system" fn(u32, u32, *mut u16, *const c_void) -> u32,
+    set_profile: unsafe extern "system" fn(HANDLE, *const GUID, u32, *const u16, *const u16, i32, *const c_void, *mut u32) -> u32,
+    set_profile_eap_xml_user_data: unsafe extern "system" fn(HANDLE, *const GUID, *const u16, u32, *const u16, *const c_void) -> u32,
+    register_notification: unsafe extern "system" fn(HANDLE, u32, i32, Option<unsafe extern "system" fn(*mut L2_NOTIFICATION_DATA, *mut c_void)>, *const c_void, *const c_void, *mut u32) -> u32,
+}
+
+unsafe fn proc<T>(m: HMODULE, name: &core::ffi::CStr) -> Option<T> {
+    let p = unsafe { GetProcAddress(m, name.as_ptr().cast()) }?;
+    Some(unsafe { std::mem::transmute_copy(&p) })
+}
+
+impl WlanApi {
+    unsafe fn load() -> Option<Self> {
+        let dll = wide("wlanapi.dll");
+        let m = unsafe { LoadLibraryW(dll.as_ptr()) };
+        if m.is_null() {
+            return None;
+        }
+        Some(Self {
+            open_handle: unsafe { proc(m, c"WlanOpenHandle") }?,
+            close_handle: unsafe { proc(m, c"WlanCloseHandle") }?,
+            enum_interfaces: unsafe { proc(m, c"WlanEnumInterfaces") }?,
+            free_memory: unsafe { proc(m, c"WlanFreeMemory") }?,
+            scan: unsafe { proc(m, c"WlanScan") }?,
+            get_available_network_list: unsafe { proc(m, c"WlanGetAvailableNetworkList") }?,
+            query_interface: unsafe { proc(m, c"WlanQueryInterface") }?,
+            connect: unsafe { proc(m, c"WlanConnect") }?,
+            disconnect: unsafe { proc(m, c"WlanDisconnect") }?,
+            delete_profile: unsafe { proc(m, c"WlanDeleteProfile") }?,
+            reason_code_to_string: unsafe { proc(m, c"WlanReasonCodeToString") }?,
+            set_profile: unsafe { proc(m, c"WlanSetProfile") }?,
+            set_profile_eap_xml_user_data: unsafe { proc(m, c"WlanSetProfileEapXmlUserData") }?,
+            register_notification: unsafe { proc(m, c"WlanRegisterNotification") }?,
+        })
+    }
+}
+
+static WLAN_API: OnceLock<Option<WlanApi>> = OnceLock::new();
+
+fn wlan() -> Option<&'static WlanApi> {
+    WLAN_API.get_or_init(|| unsafe { WlanApi::load() }).as_ref()
+}
 
 /// The message a WLAN event posts to the window: wParam = the ACM notification code.
 /// For `wlan_notification_acm_connection_complete` lParam is a `Box<(u32 reason, String profile)>` the window takes back.
@@ -97,28 +175,33 @@ fn eap_of(secured: bool, auth: i32) -> Option<&'static str> {
     }
 }
 
-struct Client(HANDLE);
+struct Client(&'static WlanApi, HANDLE);
 
 impl Drop for Client {
     fn drop(&mut self) {
-        unsafe { WlanCloseHandle(self.0, null()) };
+        unsafe { (self.0.close_handle)(self.1, null()) };
     }
 }
 
-/// A WLAN handle and the GUIDs of all Wi-Fi adapters (None without any).
-fn open_all() -> Option<(Client, Vec<GUID>)> {
+/// A WLAN handle and the GUIDs of all Wi-Fi adapters (None without any or without wlanapi.dll).
+fn open_all_with(api: Option<&'static WlanApi>) -> Option<(Client, Vec<GUID>)> {
+    let w = api?;
     let (mut ver, mut h) = (0u32, null_mut());
-    if unsafe { WlanOpenHandle(WLAN_API_VERSION_2_0, null(), &mut ver, &mut h) } != 0 {
+    if unsafe { (w.open_handle)(WLAN_API_VERSION_2_0, null(), &mut ver, &mut h) } != 0 {
         return None;
     }
-    let c = Client(h);
+    let c = Client(w, h);
     let mut list: *mut WLAN_INTERFACE_INFO_LIST = null_mut();
-    if unsafe { WlanEnumInterfaces(h, null(), &mut list) } != 0 || list.is_null() {
+    if unsafe { (w.enum_interfaces)(h, null(), &mut list) } != 0 || list.is_null() {
         return None;
     }
     let guids: Vec<GUID> = unsafe { std::slice::from_raw_parts((*list).InterfaceInfo.as_ptr(), (*list).dwNumberOfItems as usize).iter().map(|i| i.InterfaceGuid).collect() };
-    unsafe { WlanFreeMemory(list as _) };
+    unsafe { (w.free_memory)(list as _) };
     (!guids.is_empty()).then_some((c, guids))
+}
+
+fn open_all() -> Option<(Client, Vec<GUID>)> {
+    open_all_with(wlan())
 }
 
 fn utf16(s: &[u16]) -> String {
@@ -157,7 +240,7 @@ fn tidy(v: Vec<Net>) -> Vec<Net> {
 pub fn scan() {
     if let Some((c, guids)) = open_all() {
         for g in guids {
-            unsafe { WlanScan(c.0, &g, null(), null(), null()) };
+            unsafe { (c.0.scan)(c.1, &g, null(), null(), null()) };
         }
     }
 }
@@ -166,12 +249,12 @@ pub fn scan() {
 pub static DENIED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// Visible networks from the last scan. Empty without a Wi-Fi adapter or with the radio off.
-pub fn list() -> Vec<Net> {
-    let Some((c, guids)) = open_all() else { return vec![] };
+fn list_with(api: Option<&'static WlanApi>) -> Vec<Net> {
+    let Some((c, guids)) = open_all_with(api) else { return vec![] };
     let mut out = vec![];
     for guid in guids {
         let mut nl: *mut WLAN_AVAILABLE_NETWORK_LIST = null_mut();
-        let err = unsafe { WlanGetAvailableNetworkList(c.0, &guid, 0, null(), &mut nl) };
+        let err = unsafe { (c.0.get_available_network_list)(c.1, &guid, 0, null(), &mut nl) };
         DENIED.store(err == 5, std::sync::atomic::Ordering::Relaxed); // ERROR_ACCESS_DENIED
         if err != 0 || nl.is_null() {
             continue;
@@ -190,18 +273,22 @@ pub fn list() -> Vec<Net> {
                 iface: guid,
             }
         }));
-        unsafe { WlanFreeMemory(nl as _) };
+        unsafe { (c.0.free_memory)(nl as _) };
     }
     tidy(out)
 }
 
+pub fn list() -> Vec<Net> {
+    list_with(wlan())
+}
+
 /// (software switch on, hardware switch on) of the adapter's radio; None without a Wi-Fi adapter.
-pub fn radio() -> Option<(bool, bool)> {
-    let (c, guids) = open_all()?;
+fn radio_with(api: Option<&'static WlanApi>) -> Option<(bool, bool)> {
+    let (c, guids) = open_all_with(api)?;
     let (mut soft, mut hard, mut any) = (false, true, false);
     for guid in guids {
         let (mut n, mut p, mut ty) = (0u32, null_mut(), 0);
-        if unsafe { WlanQueryInterface(c.0, &guid, wlan_intf_opcode_radio_state, null(), &mut n, &mut p, &mut ty) } != 0 || p.is_null() {
+        if unsafe { (c.0.query_interface)(c.1, &guid, wlan_intf_opcode_radio_state, null(), &mut n, &mut p, &mut ty) } != 0 || p.is_null() {
             continue;
         }
         let st = unsafe { &*(p as *const WLAN_RADIO_STATE) };
@@ -209,9 +296,13 @@ pub fn radio() -> Option<(bool, bool)> {
         soft |= phys.iter().any(|x| x.dot11SoftwareRadioState == dot11_radio_state_on);
         hard &= phys.iter().all(|x| x.dot11HardwareRadioState == dot11_radio_state_on);
         any = true;
-        unsafe { WlanFreeMemory(p) };
+        unsafe { (c.0.free_memory)(p) };
     }
     any.then_some((soft, hard))
+}
+
+pub fn radio() -> Option<(bool, bool)> {
+    radio_with(wlan())
 }
 
 /// Turns the Wi-Fi radio on or off, in a thread (the WinRT call waits). The window sees the change on its next refresh.
@@ -227,32 +318,50 @@ pub fn set_radio(on: bool) {
 }
 
 /// Starts the connection to a saved profile (the result comes as `wlan_notification_acm_connection_complete`).
-pub fn connect(profile: &str, guid: &GUID) -> bool {
-    let Some((c, _)) = open_all() else { return false };
+fn connect_with(api: Option<&'static WlanApi>, profile: &str, guid: &GUID) -> bool {
+    let Some((c, _)) = open_all_with(api) else { return false };
     let name = wide(profile);
     let p = WLAN_CONNECTION_PARAMETERS { wlanConnectionMode: wlan_connection_mode_profile, strProfile: name.as_ptr(), pDot11Ssid: null_mut(), pDesiredBssidList: null_mut(), dot11BssType: dot11_BSS_type_infrastructure, dwFlags: 0 };
-    unsafe { WlanConnect(c.0, guid, &p, null()) == 0 }
+    unsafe { (c.0.connect)(c.1, guid, &p, null()) == 0 }
+}
+
+pub fn connect(profile: &str, guid: &GUID) -> bool {
+    connect_with(wlan(), profile, guid)
+}
+
+fn disconnect_with(api: Option<&'static WlanApi>) -> bool {
+    open_all_with(api).is_some_and(|(c, guids)| guids.iter().fold(false, |any, g| unsafe { (c.0.disconnect)(c.1, g, null()) == 0 } || any))
 }
 
 pub fn disconnect() -> bool {
-    open_all().is_some_and(|(c, guids)| guids.iter().fold(false, |any, g| unsafe { WlanDisconnect(c.0, g, null()) == 0 } || any))
+    disconnect_with(wlan())
 }
 
 /// Deletes a saved profile (Windows forgets the password; a connected network drops).
+fn forget_with(api: Option<&'static WlanApi>, profile: &str) -> bool {
+    open_all_with(api).is_some_and(|(c, guids)| guids.iter().fold(false, |any, g| unsafe { (c.0.delete_profile)(c.1, g, wide(profile).as_ptr(), null()) == 0 } || any))
+}
+
 pub fn forget(profile: &str) -> bool {
-    open_all().is_some_and(|(c, guids)| guids.iter().fold(false, |any, g| unsafe { WlanDeleteProfile(c.0, g, wide(profile).as_ptr(), null()) == 0 } || any))
+    forget_with(wlan(), profile)
 }
 
 /// Windows' own (localized) text for a WLAN reason code.
-pub fn reason_text(code: u32) -> String {
-    let mut buf = [0u16; 512];
-    if unsafe { WlanReasonCodeToString(code, buf.len() as u32, buf.as_mut_ptr(), null()) } == 0 {
-        let s = utf16(&buf);
-        if !s.is_empty() {
-            return s;
+fn reason_text_with(api: Option<&'static WlanApi>, code: u32) -> String {
+    if let Some(w) = api {
+        let mut buf = [0u16; 512];
+        if unsafe { (w.reason_code_to_string)(code, buf.len() as u32, buf.as_mut_ptr(), null()) } == 0 {
+            let s = utf16(&buf);
+            if !s.is_empty() {
+                return s;
+            }
         }
     }
     tf!("код {}", "code {}", ja: "コード {}", pt: "código {}", zh: "代码 {}", code)
+}
+
+pub fn reason_text(code: u32) -> String {
+    reason_text_with(wlan(), code)
 }
 
 fn xml_escape(s: &str) -> String {
@@ -284,7 +393,7 @@ pub fn add_and_connect(ssid: &str, raw: &[u8], sec: Sec, key: &str, hidden: bool
     let Some((c, guid)) = pick(iface) else { return Err(t!("Нет адаптера Wi-Fi", "No Wi-Fi adapter", ja: "Wi-Fi アダプターがありません", pt: "Sem adaptador Wi-Fi", zh: "没有 Wi-Fi 适配器").into()) };
     let mut xml = wide(&profile_xml(ssid, raw, sec, key, kt, hidden));
     let mut reason = 0u32;
-    let rc = unsafe { WlanSetProfile(c.0, &guid, 0, xml.as_ptr(), null(), 1, null(), &mut reason) };
+    let rc = unsafe { (c.0.set_profile)(c.1, &guid, 0, xml.as_ptr(), null(), 1, null(), &mut reason) };
     xml.iter_mut().for_each(|w| *w = 0); // the password is in there: not left in freed memory
     if rc != 0 {
         return Err(if rc == ERROR_ACCESS_DENIED { t!("Windows запретила сохранять сети (политика)", "Windows refused to save networks (policy)", ja: "Windows がネットワークの保存を拒否しました (ポリシー)", pt: "O Windows recusou salvar redes (política)", zh: "Windows 拒绝保存网络（策略限制）").into() } else { tf!("Профиль не принят: {}", "Profile rejected: {}", ja: "プロファイルが受け付けられませんでした: {}", pt: "Perfil rejeitado: {}", zh: "配置文件被拒绝：{}", reason_text(reason)) });
@@ -330,12 +439,12 @@ pub fn add_eap_and_connect(ssid: &str, raw: &[u8], auth: &str, user: &str, pass:
     let Some((c, guid)) = pick(iface) else { return Err(t!("Нет адаптера Wi-Fi", "No Wi-Fi adapter", ja: "Wi-Fi アダプターがありません", pt: "Sem adaptador Wi-Fi", zh: "没有 Wi-Fi 适配器").into()) };
     let xml = wide(&eap_profile_xml(ssid, raw, auth, hidden));
     let mut reason = 0u32;
-    let rc = unsafe { WlanSetProfile(c.0, &guid, 0, xml.as_ptr(), null(), 1, null(), &mut reason) };
+    let rc = unsafe { (c.0.set_profile)(c.1, &guid, 0, xml.as_ptr(), null(), 1, null(), &mut reason) };
     if rc != 0 {
         return Err(if rc == ERROR_ACCESS_DENIED { t!("Windows запретила сохранять сети (политика)", "Windows refused to save networks (policy)", ja: "Windows がネットワークの保存を拒否しました (ポリシー)", pt: "O Windows recusou salvar redes (política)", zh: "Windows 拒绝保存网络（策略限制）").into() } else { tf!("Профиль не принят: {}", "Profile rejected: {}", ja: "プロファイルが受け付けられませんでした: {}", pt: "Perfil rejeitado: {}", zh: "配置文件被拒绝：{}", reason_text(reason)) });
     }
     let mut creds = wide(&eap_user_xml(user, pass));
-    let rc = unsafe { WlanSetProfileEapXmlUserData(c.0, &guid, wide(ssid).as_ptr(), 0, creds.as_ptr(), null()) };
+    let rc = unsafe { (c.0.set_profile_eap_xml_user_data)(c.1, &guid, wide(ssid).as_ptr(), 0, creds.as_ptr(), null()) };
     creds.fill(0); // the password is in there: not left in freed memory
     if rc != 0 {
         forget(ssid);
@@ -369,9 +478,10 @@ unsafe extern "system" fn on_event(d: *mut L2_NOTIFICATION_DATA, ctx: *mut core:
 
 /// Sends the window WLAN events for as long as the process lives (the handle is kept open on purpose).
 pub fn watch(hwnd: HWND) {
+    let Some(w) = wlan() else { return };
     let (mut ver, mut h) = (0u32, null_mut());
-    if unsafe { WlanOpenHandle(WLAN_API_VERSION_2_0, null(), &mut ver, &mut h) } == 0 {
-        unsafe { WlanRegisterNotification(h, WLAN_NOTIFICATION_SOURCE_ACM, 1, Some(on_event), hwnd as _, null(), null_mut()) };
+    if unsafe { (w.open_handle)(WLAN_API_VERSION_2_0, null(), &mut ver, &mut h) } == 0 {
+        unsafe { (w.register_notification)(h, WLAN_NOTIFICATION_SOURCE_ACM, 1, Some(on_event), hwnd as _, null(), null_mut()) };
     }
 }
 
@@ -432,6 +542,18 @@ mod tests {
         assert!(x.contains("<nonBroadcast>true</nonBroadcast>") && x.contains("<authentication>WPA2PSK</authentication><encryption>AES</encryption>"));
         let o = profile_xml("open", b"open", Sec::Open, "", "", false);
         assert!(!o.contains("sharedKey") && !o.contains("nonBroadcast") && o.contains("<encryption>none</encryption>"));
+    }
+
+    #[test]
+    fn missing_wlanapi_falls_back_gracefully() {
+        let g: GUID = unsafe { std::mem::zeroed() };
+        assert!(open_all_with(None).is_none());
+        assert!(list_with(None).is_empty());
+        assert_eq!(radio_with(None), None);
+        assert!(!connect_with(None, "p", &g));
+        assert!(!disconnect_with(None));
+        assert!(!forget_with(None, "p"));
+        assert_eq!(reason_text_with(None, 42), "код 42");
     }
 }
 

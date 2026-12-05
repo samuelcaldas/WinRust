@@ -180,6 +180,9 @@ pub fn explorer_lent() -> bool {
 }
 
 fn run(uri: &str) {
+    if !proc::has_system_settings() || !proc::is_stock_explorer() {
+        return;
+    }
     kill_stale();
     let mut started = false;
     let mut lent = std::ptr::null_mut();
@@ -273,6 +276,10 @@ pub fn open(uri: &str) {
         if Command::new(exe).arg(page).stdin(Stdio::null()).creation_flags(0x0800_0000).spawn().is_ok() {
             return;
         }
+    }
+    // On Server Core (SystemSettings.exe / stock explorer.exe absent), never spawn explorer.exe ms-settings: or poll 60s.
+    if !proc::has_system_settings() {
+        return;
     }
     let uri = uri.to_string();
     std::thread::spawn(move || run(&uri)); // shortcut: dies with the host process, which is long-lived (reshell, topbar)

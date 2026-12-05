@@ -142,6 +142,28 @@ pub fn kill_shell_explorers() {
     shell_explorers().into_iter().for_each(kill);
 }
 
+/// Whether Windows' immersive SystemSettings.exe exists (absent on Server Core).
+pub fn has_system_settings() -> bool {
+    let root = std::env::var_os("SystemRoot").unwrap_or_else(|| r"C:\Windows".into());
+    std::path::Path::new(&root).join(r"ImmersiveControlPanel\SystemSettings.exe").is_file()
+}
+
+/// Whether `C:\Windows\explorer.exe` is the stock Windows shell (false on Server Core where it is absent or replaced by WinFile / rust-explorer).
+pub fn is_stock_explorer() -> bool {
+    let root = std::env::var_os("SystemRoot").unwrap_or_else(|| r"C:\Windows".into());
+    let exp = std::path::Path::new(&root).join("explorer.exe");
+    if !exp.is_file() || !has_system_settings() {
+        return false;
+    }
+    if let Some(rx) = crate::file_manager()
+        && let (Ok(em), Ok(rm)) = (exp.metadata(), rx.metadata())
+        && em.len() == rm.len()
+    {
+        return false;
+    }
+    true
+}
+
 /// Whether this process runs with an elevated (administrator) token.
 pub fn elevated() -> bool {
     use windows_sys::Win32::{Security::{GetTokenInformation, TOKEN_ELEVATION, TOKEN_QUERY, TokenElevation}, System::Threading::{GetCurrentProcess, OpenProcessToken}};

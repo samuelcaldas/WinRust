@@ -51,38 +51,42 @@ thread_local! {
 }
 
 pub(crate) unsafe fn read_wifi() {
-    let mut h: HANDLE = WLAN.get() as HANDLE;
     let mut q = -1;
-    if h.is_null() {
-        let mut ver = 0u32;
-        if WlanOpenHandle(2, null(), &mut ver, &mut h) != 0 {
-            h = null_mut();
-        }
-        WLAN.set(h as usize);
-    }
-    if !h.is_null() {
-        let mut list: *mut WLAN_INTERFACE_INFO_LIST = null_mut();
-        if WlanEnumInterfaces(h, null(), &mut list) != 0 {
-            WlanCloseHandle(h, null()); // stale handle (service restarted): reopen next time
-            WLAN.set(0);
-        } else {
-            let l = &*list;
-            for i in 0..l.dwNumberOfItems as usize {
-                let ifc = &*l.InterfaceInfo.as_ptr().add(i);
-                let (mut size, mut data) = (0u32, null_mut());
-                if ifc.isState != wlan_interface_state_connected {
-                    continue;
-                }
-                if WlanQueryInterface(h, &ifc.InterfaceGuid, wlan_intf_opcode_current_connection, null(), &mut size, &mut data, null_mut()) == 0 {
-                    q = (*(data as *const WLAN_CONNECTION_ATTRIBUTES)).wlanAssociationAttributes.wlanSignalQuality as i32;
-                    WlanFreeMemory(data);
-                } else {
-                    // the details need the location permission (Windows 11 24H2): still Wi-Fi, never "cable" (#174)
-                    q = q.max(100);
-                }
+    if let Some(w) = crate::wlan::api() {
+        let mut h: HANDLE = WLAN.get() as HANDLE;
+        if h.is_null() {
+            let mut ver = 0u32;
+            if (w.open_handle)(2, null(), &mut ver, &mut h) != 0 {
+                h = null_mut();
             }
-            WlanFreeMemory(list as *const _);
+            WLAN.set(h as usize);
         }
+        if !h.is_null() {
+            let mut list: *mut WLAN_INTERFACE_INFO_LIST = null_mut();
+            if (w.enum_interfaces)(h, null(), &mut list) != 0 || list.is_null() {
+                (w.close_handle)(h, null()); // stale handle (service restarted): reopen next time
+                WLAN.set(0);
+            } else {
+                let l = &*list;
+                for i in 0..l.dwNumberOfItems as usize {
+                    let ifc = &*l.InterfaceInfo.as_ptr().add(i);
+                    let (mut size, mut data) = (0u32, null_mut());
+                    if ifc.isState != wlan_interface_state_connected {
+                        continue;
+                    }
+                    if (w.query_interface)(h, &ifc.InterfaceGuid, wlan_intf_opcode_current_connection, null(), &mut size, &mut data, null_mut()) == 0 {
+                        q = (*(data as *const WLAN_CONNECTION_ATTRIBUTES)).wlanAssociationAttributes.wlanSignalQuality as i32;
+                        (w.free_memory)(data);
+                    } else {
+                        // the details need the location permission (Windows 11 24H2): still Wi-Fi, never "cable" (#174)
+                        q = q.max(100);
+                    }
+                }
+                (w.free_memory)(list as *const _);
+            }
+        }
+    } else {
+        WLAN.set(0);
     }
     WIFI.set(q);
     // Windows' own verdict (the same one its tray icon shows): a connection without internet is not "online"

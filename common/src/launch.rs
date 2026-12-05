@@ -53,20 +53,63 @@ fn is_uri(t: &str) -> bool {
 /// `runas` starts executables only (it cannot pass them arguments), so the console and control-panel files go through the
 /// shell's own association, which is also where their elevation comes from.
 pub fn program(target: &str) -> bool {
+    program_with_args(target, "", None)
+}
+
+/// Formats `target` and optional `args` into a Windows command line.
+pub fn build_cmdline(target: &str, args: &str) -> String {
+    let target = target.trim().trim_matches('"');
+    let args = args.trim();
+    if args.is_empty() {
+        format!("\"{target}\"")
+    } else {
+        format!("\"{target}\" {args}")
+    }
+}
+
+/// Starts a program (optionally with arguments and working directory) with the desktop user's normal token.
+/// Never falls back to raw elevated `ShellExecuteW` for executables when running elevated.
+pub fn program_with_args(target: &str, args: &str, workdir: Option<&str>) -> bool {
     use std::os::windows::process::CommandExt;
     let target = target.trim().trim_matches('"');
     if target.is_empty() {
         return false;
     }
-    if matches!(ext_of(target).as_str(), "exe" | "com" | "scr") {
-        if elevated() && as_session_user(&format!("\"{target}\"")) {
-            return true;
+    let ext = ext_of(target);
+    let args_trimmed = args.trim();
+    let cmdline = build_cmdline(target, args_trimmed);
+    if matches!(ext.as_str(), "exe" | "com" | "scr") {
+        if elevated() {
+            if as_session_user_cmd(&cmdline, workdir) {
+                return true;
+            }
+            let mut cmd = Command::new("runas");
+            if args_trimmed.is_empty() {
+                cmd.args(["/trustlevel:0x20000", target]);
+            } else {
+                cmd.raw_arg(format!("/trustlevel:0x20000 \"{}\"", cmdline.replace('"', "\\\"")));
+            }
+            if let Some(wd) = workdir.map(str::trim).filter(|d| !d.is_empty() && std::path::Path::new(d).is_dir()) {
+                cmd.current_dir(wd);
+            }
+            return cmd.creation_flags(NO_WINDOW).spawn().is_ok();
         }
-        if Command::new("runas").args(["/trustlevel:0x20000", target]).creation_flags(NO_WINDOW).spawn().is_ok() {
+        let mut cmd = Command::new(target);
+        if !args_trimmed.is_empty() {
+            cmd.raw_arg(args_trimmed);
+        }
+        if let Some(wd) = workdir.map(str::trim).filter(|d| !d.is_empty() && std::path::Path::new(d).is_dir()) {
+            cmd.current_dir(wd);
+        }
+        return cmd.spawn().is_ok();
+    }
+    if matches!(ext.as_str(), "bat" | "cmd") && elevated() {
+        let bat_cmd = format!("cmd.exe /c {cmdline}");
+        if as_session_user_cmd(&bat_cmd, workdir) {
             return true;
         }
     }
-    shell_execute(target)
+    shell_execute_with(target, args_trimmed, workdir)
 }
 
 /// This process really has admin rights: the Administrators group is on. The "basic user" token says it is elevated too
@@ -75,13 +118,24 @@ fn elevated() -> bool {
     unsafe { windows_sys::Win32::UI::Shell::IsUserAnAdmin() != 0 }
 }
 
-/// Starts `cmdline` with the token of the session's own shell host (sihost.exe, always there and never elevated; Explorer
-/// when it is missing): the token a program started from the desktop gets. Needs an elevated caller (CreateProcessWithTokenW
-/// wants SeImpersonatePrivilege). False when nothing was started.
-fn as_session_user(cmdline: &str) -> bool {
+/// Donor process rank in `as_session_user_cmd`: lower is preferred, and unelevated donors always beat elevated ones.
+fn donor_rank(exe_lower: &str) -> Option<u8> {
+    match exe_lower {
+        "sihost.exe" => Some(0),
+        "explorer.exe" => Some(1),
+        "rs-shell.exe" => Some(2),
+        "rust-explorer.exe" => Some(3),
+        "winxshell.exe" => Some(4),
+        _ => None,
+    }
+}
+
+/// Starts `cmdline` with the token of the session's own shell host (`sihost.exe`, `explorer.exe`, `rs-shell.exe`,
+/// `rust-explorer.exe`, `winxshell.exe`). Needs an elevated caller (`CreateProcessWithTokenW` wants `SeImpersonatePrivilege`).
+pub fn as_session_user_cmd(cmdline: &str, workdir: Option<&str>) -> bool {
     use windows_sys::Win32::{
         Foundation::{CloseHandle, HANDLE},
-        Security::{DuplicateTokenEx, SecurityImpersonation, TOKEN_ASSIGN_PRIMARY, TOKEN_DUPLICATE, TOKEN_QUERY, TokenPrimary},
+        Security::{DuplicateTokenEx, GetTokenInformation, SecurityImpersonation, TOKEN_ASSIGN_PRIMARY, TOKEN_DUPLICATE, TOKEN_ELEVATION, TOKEN_QUERY, TokenElevation, TokenPrimary},
         System::{
             Diagnostics::ToolHelp::{CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW, TH32CS_SNAPPROCESS},
             RemoteDesktop::ProcessIdToSessionId,
@@ -93,35 +147,47 @@ fn as_session_user(cmdline: &str) -> bool {
     unsafe {
         let mut mine = 0u32;
         ProcessIdToSessionId(std::process::id(), &mut mine);
-        // the donors in this session, sihost first
         let snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
         if snap.is_null() || snap as isize == -1 {
             return false;
         }
         let mut pe: PROCESSENTRY32W = std::mem::zeroed();
         pe.dwSize = size_of::<PROCESSENTRY32W>() as u32;
-        let mut donors: Vec<(u8, u32)> = vec![];
+        let mut donors: Vec<(u8, u8, u32)> = vec![];
         let mut more = Process32FirstW(snap, &mut pe) != 0;
         while more {
             let name = String::from_utf16_lossy(&pe.szExeFile[..pe.szExeFile.iter().position(|&c| c == 0).unwrap_or(0)]).to_lowercase();
-            let rank = match name.as_str() {
-                "sihost.exe" => Some(0),
-                "explorer.exe" => Some(1),
-                _ => None,
-            };
             let mut s = u32::MAX;
-            if let Some(r) = rank
+            if let Some(r) = donor_rank(&name)
                 && ProcessIdToSessionId(pe.th32ProcessID, &mut s) != 0
                 && s == mine
             {
-                donors.push((r, pe.th32ProcessID));
+                let mut is_elev: u8 = 1;
+                let p = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pe.th32ProcessID);
+                if !p.is_null() {
+                    let mut tok: HANDLE = std::ptr::null_mut();
+                    if OpenProcessToken(p, TOKEN_QUERY, &mut tok) != 0 {
+                        let (mut e, mut n) = (TOKEN_ELEVATION { TokenIsElevated: 0 }, 0u32);
+                        if GetTokenInformation(tok, TokenElevation, &mut e as *mut _ as _, size_of::<TOKEN_ELEVATION>() as u32, &mut n) != 0 {
+                            is_elev = if e.TokenIsElevated != 0 { 1 } else { 0 };
+                        }
+                        CloseHandle(tok);
+                    }
+                    CloseHandle(p);
+                }
+                donors.push((is_elev, r, pe.th32ProcessID));
             }
             more = Process32NextW(snap, &mut pe) != 0;
         }
         CloseHandle(snap);
         donors.sort();
-        let dir = std::env::var("USERPROFILE").map(|d| wide(&d)).unwrap_or_else(|_| vec![0]);
-        for (_, pid) in donors {
+        let dir = workdir
+            .map(str::trim)
+            .filter(|d| !d.is_empty() && std::path::Path::new(d).is_dir())
+            .map(&wide)
+            .or_else(|| std::env::var("USERPROFILE").ok().map(|d| wide(&d)))
+            .unwrap_or_else(|| vec![0]);
+        for (_, _, pid) in donors {
             let p = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
             if p.is_null() {
                 continue;
@@ -153,18 +219,29 @@ fn as_session_user(cmdline: &str) -> bool {
     }
 }
 
-/// The shell's own "open" association: the last resort, and the normal way for `.msc` / `.cpl` / `.bat`.
-fn shell_execute(target: &str) -> bool {
+/// The shell's own "open" association: the last resort, and the normal way for `.msc` / `.cpl`.
+fn shell_execute_with(target: &str, args: &str, workdir: Option<&str>) -> bool {
     use std::ptr::{null, null_mut};
     use windows_sys::Win32::{UI::Shell::ShellExecuteW, UI::WindowsAndMessaging::SW_SHOWNORMAL};
     let wide = |s: &str| s.encode_utf16().chain([0]).collect::<Vec<u16>>();
     let (verb, file) = (wide("open"), wide(target));
-    unsafe { ShellExecuteW(null_mut(), verb.as_ptr(), file.as_ptr(), null(), null(), SW_SHOWNORMAL) as isize > 32 }
+    let par = (!args.is_empty()).then(|| wide(args));
+    let dir = workdir.map(str::trim).filter(|d| !d.is_empty()).map(&wide);
+    unsafe {
+        ShellExecuteW(
+            null_mut(),
+            verb.as_ptr(),
+            file.as_ptr(),
+            par.as_ref().map_or(null(), |w| w.as_ptr()),
+            dir.as_ref().map_or(null(), |w| w.as_ptr()),
+            SW_SHOWNORMAL,
+        ) as isize > 32
+    }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::is_program;
+    use super::{build_cmdline, donor_rank, is_program};
 
     #[test]
     fn programs_are_told_from_shell_targets() {
@@ -175,5 +252,21 @@ mod tests {
         for p in ["shell:MyComputerFolder", "ms-settings:", "https://example.com", r"C:\Users", "app.lnk", "regedit"] {
             assert!(!is_program(p), "{p} is not a program");
         }
+    }
+
+    #[test]
+    fn donor_lookup_includes_wcos_shells_in_priority_order() {
+        assert_eq!(donor_rank("sihost.exe"), Some(0));
+        assert_eq!(donor_rank("explorer.exe"), Some(1));
+        assert_eq!(donor_rank("rs-shell.exe"), Some(2));
+        assert_eq!(donor_rank("rust-explorer.exe"), Some(3));
+        assert_eq!(donor_rank("winxshell.exe"), Some(4));
+        assert_eq!(donor_rank("notepad.exe"), None);
+    }
+
+    #[test]
+    fn build_cmdline_quotes_target_and_appends_args() {
+        assert_eq!(build_cmdline(r#"C:\Program Files\App\app.exe"#, ""), r#""C:\Program Files\App\app.exe""#);
+        assert_eq!(build_cmdline(r#""C:\App\app.exe""#, "  --flag 1 "), r#""C:\App\app.exe" --flag 1"#);
     }
 }
