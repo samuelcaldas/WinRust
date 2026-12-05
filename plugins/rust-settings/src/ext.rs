@@ -42,14 +42,20 @@ impl RasApi {
         if m.is_null() {
             return None;
         }
-        Some(Self {
-            enum_entries: unsafe { ras_proc(m, c"RasEnumEntriesW") }?,
-            enum_connections: unsafe { ras_proc(m, c"RasEnumConnectionsW") }?,
-            get_error_string: unsafe { ras_proc(m, c"RasGetErrorStringW") }?,
-            get_entry_dial_params: unsafe { ras_proc(m, c"RasGetEntryDialParamsW") }?,
-            dial: unsafe { ras_proc(m, c"RasDialW") }?,
-            hang_up: unsafe { ras_proc(m, c"RasHangUpW") }?,
-        })
+        let loaded = (|| -> Option<Self> {
+            Some(Self {
+                enum_entries: unsafe { ras_proc(m, c"RasEnumEntriesW") }?,
+                enum_connections: unsafe { ras_proc(m, c"RasEnumConnectionsW") }?,
+                get_error_string: unsafe { ras_proc(m, c"RasGetErrorStringW") }?,
+                get_entry_dial_params: unsafe { ras_proc(m, c"RasGetEntryDialParamsW") }?,
+                dial: unsafe { ras_proc(m, c"RasDialW") }?,
+                hang_up: unsafe { ras_proc(m, c"RasHangUpW") }?,
+            })
+        })();
+        if loaded.is_none() {
+            unsafe { FreeLibrary(m) };
+        }
+        loaded
     }
 }
 

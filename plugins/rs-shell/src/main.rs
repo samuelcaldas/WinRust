@@ -462,7 +462,7 @@ fn overlay_watch(replace: bool, desktop: PathBuf, up: impl Fn() -> bool) {
             // the bar will not stay up: give the system's taskbar (or WinXShell on Server Core) back and stop
             fallback_shell(replace);
             log("overlay: topbar keeps dying, fallback completed");
-            return;
+            std::process::exit(0);
         }
         misses = 0;
     }

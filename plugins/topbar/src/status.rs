@@ -75,8 +75,12 @@ pub(crate) unsafe fn read_wifi() {
                         continue;
                     }
                     if (w.query_interface)(h, &ifc.InterfaceGuid, wlan_intf_opcode_current_connection, null(), &mut size, &mut data, null_mut()) == 0 {
-                        q = (*(data as *const WLAN_CONNECTION_ATTRIBUTES)).wlanAssociationAttributes.wlanSignalQuality as i32;
-                        (w.free_memory)(data);
+                        if !data.is_null() && size as usize >= std::mem::size_of::<WLAN_CONNECTION_ATTRIBUTES>() {
+                            q = (*(data as *const WLAN_CONNECTION_ATTRIBUTES)).wlanAssociationAttributes.wlanSignalQuality as i32;
+                        }
+                        if !data.is_null() {
+                            (w.free_memory)(data);
+                        }
                     } else {
                         // the details need the location permission (Windows 11 24H2): still Wi-Fi, never "cable" (#174)
                         q = q.max(100);

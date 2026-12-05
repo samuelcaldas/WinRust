@@ -63,22 +63,28 @@ impl WlanApi {
         if m.is_null() {
             return None;
         }
-        Some(Self {
-            open_handle: unsafe { proc(m, c"WlanOpenHandle") }?,
-            close_handle: unsafe { proc(m, c"WlanCloseHandle") }?,
-            enum_interfaces: unsafe { proc(m, c"WlanEnumInterfaces") }?,
-            free_memory: unsafe { proc(m, c"WlanFreeMemory") }?,
-            scan: unsafe { proc(m, c"WlanScan") }?,
-            get_available_network_list: unsafe { proc(m, c"WlanGetAvailableNetworkList") }?,
-            query_interface: unsafe { proc(m, c"WlanQueryInterface") }?,
-            connect: unsafe { proc(m, c"WlanConnect") }?,
-            disconnect: unsafe { proc(m, c"WlanDisconnect") }?,
-            delete_profile: unsafe { proc(m, c"WlanDeleteProfile") }?,
-            reason_code_to_string: unsafe { proc(m, c"WlanReasonCodeToString") }?,
-            set_profile: unsafe { proc(m, c"WlanSetProfile") }?,
-            set_profile_eap_xml_user_data: unsafe { proc(m, c"WlanSetProfileEapXmlUserData") }?,
-            register_notification: unsafe { proc(m, c"WlanRegisterNotification") }?,
-        })
+        let loaded = (|| -> Option<Self> {
+            Some(Self {
+                open_handle: unsafe { proc(m, c"WlanOpenHandle") }?,
+                close_handle: unsafe { proc(m, c"WlanCloseHandle") }?,
+                enum_interfaces: unsafe { proc(m, c"WlanEnumInterfaces") }?,
+                free_memory: unsafe { proc(m, c"WlanFreeMemory") }?,
+                scan: unsafe { proc(m, c"WlanScan") }?,
+                get_available_network_list: unsafe { proc(m, c"WlanGetAvailableNetworkList") }?,
+                query_interface: unsafe { proc(m, c"WlanQueryInterface") }?,
+                connect: unsafe { proc(m, c"WlanConnect") }?,
+                disconnect: unsafe { proc(m, c"WlanDisconnect") }?,
+                delete_profile: unsafe { proc(m, c"WlanDeleteProfile") }?,
+                reason_code_to_string: unsafe { proc(m, c"WlanReasonCodeToString") }?,
+                set_profile: unsafe { proc(m, c"WlanSetProfile") }?,
+                set_profile_eap_xml_user_data: unsafe { proc(m, c"WlanSetProfileEapXmlUserData") }?,
+                register_notification: unsafe { proc(m, c"WlanRegisterNotification") }?,
+            })
+        })();
+        if loaded.is_none() {
+            unsafe { FreeLibrary(m) };
+        }
+        loaded
     }
 }
 
@@ -288,7 +294,13 @@ fn radio_with(api: Option<&'static WlanApi>) -> Option<(bool, bool)> {
     let (mut soft, mut hard, mut any) = (false, true, false);
     for guid in guids {
         let (mut n, mut p, mut ty) = (0u32, null_mut(), 0);
-        if unsafe { (c.0.query_interface)(c.1, &guid, wlan_intf_opcode_radio_state, null(), &mut n, &mut p, &mut ty) } != 0 || p.is_null() {
+        if unsafe { (c.0.query_interface)(c.1, &guid, wlan_intf_opcode_radio_state, null(), &mut n, &mut p, &mut ty) } != 0
+            || p.is_null()
+            || (n as usize) < size_of::<WLAN_RADIO_STATE>()
+        {
+            if !p.is_null() {
+                unsafe { (c.0.free_memory)(p) };
+            }
             continue;
         }
         let st = unsafe { &*(p as *const WLAN_RADIO_STATE) };

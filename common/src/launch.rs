@@ -56,19 +56,128 @@ pub fn program(target: &str) -> bool {
     program_with_args(target, "", None)
 }
 
-/// Formats `target` and optional `args` into a Windows command line.
-pub fn build_cmdline(target: &str, args: &str) -> String {
-    let target = target.trim().trim_matches('"');
-    let args = args.trim();
-    if args.is_empty() {
-        format!("\"{target}\"")
+/// Quotes a single argument for Windows `CommandLineToArgvW` / CRT parsing,
+/// doubling any backslashes immediately preceding `"` and any trailing backslashes
+/// before the closing `"`.
+pub fn quote_arg(arg: &str) -> String {
+    let mut out = String::with_capacity(arg.len() + 2);
+    out.push('"');
+    let mut backslashes = 0usize;
+    for ch in arg.chars() {
+        if ch == '\\' {
+            backslashes += 1;
+        } else if ch == '"' {
+            for _ in 0..(backslashes * 2 + 1) {
+                out.push('\\');
+            }
+            out.push('"');
+            backslashes = 0;
+        } else {
+            for _ in 0..backslashes {
+                out.push('\\');
+            }
+            out.push(ch);
+            backslashes = 0;
+        }
+    }
+    for _ in 0..(backslashes * 2) {
+        out.push('\\');
+    }
+    out.push('"');
+    out
+}
+
+fn strip_outer_quotes(s: &str) -> &str {
+    let s = s.trim();
+    if s.len() >= 2 && s.starts_with('"') && s.ends_with('"') {
+        &s[1..s.len() - 1]
     } else {
-        format!("\"{target}\" {args}")
+        s
     }
 }
 
+/// Formats `target` and optional `args` into a Windows command line.
+pub fn build_cmdline(target: &str, args: &str) -> String {
+    let target = strip_outer_quotes(target);
+    let quoted = quote_arg(target);
+    let args = args.trim();
+    if args.is_empty() {
+        quoted
+    } else {
+        format!("{quoted} {args}")
+    }
+}
+
+fn format_runas_raw_arg(cmdline: &str) -> String {
+    format!("/trustlevel:0x20000 {}", quote_arg(cmdline))
+}
+
+/// Drops Administrator privileges via `runas /trustlevel:0x20000` for a pre-formatted command line.
+pub fn runas_unelevated(cmdline: &str, workdir: Option<&str>) -> bool {
+    use std::os::windows::process::CommandExt;
+    let cmdline = cmdline.trim();
+    if cmdline.is_empty() {
+        return false;
+    }
+    let mut cmd = Command::new("runas");
+    cmd.raw_arg(format_runas_raw_arg(cmdline));
+    if let Some(wd) = workdir.map(str::trim).filter(|d| !d.is_empty() && std::path::Path::new(d).is_dir()) {
+        cmd.current_dir(wd);
+    }
+    cmd.creation_flags(NO_WINDOW).spawn().is_ok()
+}
+
+fn spawn_cmdline(cmdline: &str, workdir: Option<&str>, flags: u32) -> bool {
+    use windows_sys::Win32::{
+        Foundation::CloseHandle,
+        System::Threading::{CREATE_UNICODE_ENVIRONMENT, CreateProcessW, PROCESS_INFORMATION, STARTUPINFOW},
+    };
+    let wide = |s: &str| s.encode_utf16().chain([0]).collect::<Vec<u16>>();
+    let mut cmd = wide(cmdline);
+    let dir = workdir
+        .map(str::trim)
+        .filter(|d| !d.is_empty() && std::path::Path::new(d).is_dir())
+        .map(&wide);
+    unsafe {
+        let mut si: STARTUPINFOW = std::mem::zeroed();
+        si.cb = size_of::<STARTUPINFOW>() as u32;
+        let mut pi: PROCESS_INFORMATION = std::mem::zeroed();
+        let ok = CreateProcessW(
+            std::ptr::null(),
+            cmd.as_mut_ptr(),
+            std::ptr::null(),
+            std::ptr::null(),
+            0,
+            CREATE_UNICODE_ENVIRONMENT | flags,
+            std::ptr::null(),
+            dir.as_ref().map_or(std::ptr::null(), |d| d.as_ptr()),
+            &si,
+            &mut pi,
+        ) != 0;
+        if ok {
+            CloseHandle(pi.hProcess);
+            CloseHandle(pi.hThread);
+        }
+        ok
+    }
+}
+
+/// Starts `cmdline` without Administrator privileges: when elevated, tries the session shell's token
+/// (`as_session_user_cmd`) first and falls back to `runas /trustlevel:0x20000` (`runas_unelevated`) so
+/// admin rights never leak. When already unelevated, spawns `cmdline` directly.
+pub fn unelevated_cmd(cmdline: &str, workdir: Option<&str>) -> bool {
+    let cmdline = cmdline.trim();
+    if cmdline.is_empty() {
+        return false;
+    }
+    if elevated() {
+        return as_session_user_cmd(cmdline, workdir) || runas_unelevated(cmdline, workdir);
+    }
+    spawn_cmdline(cmdline, workdir, NO_WINDOW)
+}
+
 /// Starts a program (optionally with arguments and working directory) with the desktop user's normal token.
-/// Never falls back to raw elevated `ShellExecuteW` for executables when running elevated.
+/// Never falls back to raw elevated `ShellExecuteW` for executables or batch scripts when running elevated.
 pub fn program_with_args(target: &str, args: &str, workdir: Option<&str>) -> bool {
     use std::os::windows::process::CommandExt;
     let target = target.trim().trim_matches('"');
@@ -80,19 +189,7 @@ pub fn program_with_args(target: &str, args: &str, workdir: Option<&str>) -> boo
     let cmdline = build_cmdline(target, args_trimmed);
     if matches!(ext.as_str(), "exe" | "com" | "scr") {
         if elevated() {
-            if as_session_user_cmd(&cmdline, workdir) {
-                return true;
-            }
-            let mut cmd = Command::new("runas");
-            if args_trimmed.is_empty() {
-                cmd.args(["/trustlevel:0x20000", target]);
-            } else {
-                cmd.raw_arg(format!("/trustlevel:0x20000 \"{}\"", cmdline.replace('"', "\\\"")));
-            }
-            if let Some(wd) = workdir.map(str::trim).filter(|d| !d.is_empty() && std::path::Path::new(d).is_dir()) {
-                cmd.current_dir(wd);
-            }
-            return cmd.creation_flags(NO_WINDOW).spawn().is_ok();
+            return as_session_user_cmd(&cmdline, workdir) || runas_unelevated(&cmdline, workdir);
         }
         let mut cmd = Command::new(target);
         if !args_trimmed.is_empty() {
@@ -105,9 +202,7 @@ pub fn program_with_args(target: &str, args: &str, workdir: Option<&str>) -> boo
     }
     if matches!(ext.as_str(), "bat" | "cmd") && elevated() {
         let bat_cmd = format!("cmd.exe /c {cmdline}");
-        if as_session_user_cmd(&bat_cmd, workdir) {
-            return true;
-        }
+        return as_session_user_cmd(&bat_cmd, workdir) || runas_unelevated(&bat_cmd, workdir);
     }
     shell_execute_with(target, args_trimmed, workdir)
 }
@@ -241,7 +336,7 @@ fn shell_execute_with(target: &str, args: &str, workdir: Option<&str>) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::{build_cmdline, donor_rank, is_program};
+    use super::{build_cmdline, donor_rank, format_runas_raw_arg, is_program, quote_arg};
 
     #[test]
     fn programs_are_told_from_shell_targets() {
@@ -265,8 +360,32 @@ mod tests {
     }
 
     #[test]
+    fn quote_arg_handles_trailing_backslashes_spaces_and_quotes() {
+        assert_eq!(quote_arg(r"C:\"), r#""C:\\""#);
+        assert_eq!(quote_arg(r"C:\Program Files\"), r#""C:\Program Files\\""#);
+        assert_eq!(quote_arg(r#"arg with "quotes" and spaces"#), r#""arg with \"quotes\" and spaces""#);
+        assert_eq!(quote_arg(r#"a\"b\"#), r#""a\\\"b\\""#);
+        assert_eq!(quote_arg(""), r#""""#);
+    }
+
+    #[test]
     fn build_cmdline_quotes_target_and_appends_args() {
         assert_eq!(build_cmdline(r#"C:\Program Files\App\app.exe"#, ""), r#""C:\Program Files\App\app.exe""#);
         assert_eq!(build_cmdline(r#""C:\App\app.exe""#, "  --flag 1 "), r#""C:\App\app.exe" --flag 1"#);
+        assert_eq!(build_cmdline(r#"C:\Dir\"#, r#""C:\\""#), r#""C:\Dir\\" "C:\\""#);
+    }
+
+    #[test]
+    fn runas_raw_arg_escapes_embedded_quotes_and_trailing_backslashes() {
+        let cmdline = build_cmdline(r#"C:\Program Files\rust-explorer\rust-explorer.exe"#, &quote_arg(r"C:\"));
+        assert_eq!(
+            format_runas_raw_arg(&cmdline),
+            r#"/trustlevel:0x20000 "\"C:\Program Files\rust-explorer\rust-explorer.exe\" \"C:\\\\\"""#
+        );
+        let cmdline2 = build_cmdline(r#"C:\App\tool.exe"#, &quote_arg(r#"hello "world"\"#));
+        assert_eq!(
+            format_runas_raw_arg(&cmdline2),
+            r#"/trustlevel:0x20000 "\"C:\App\tool.exe\" \"hello \\\"world\\\"\\\\\"""#
+        );
     }
 }

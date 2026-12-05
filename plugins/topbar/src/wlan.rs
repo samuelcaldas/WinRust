@@ -2,7 +2,7 @@
 use std::{ffi::c_void, sync::OnceLock};
 use windows_sys::{
     Win32::{
-        Foundation::HANDLE,
+        Foundation::{FreeLibrary, HANDLE},
         System::LibraryLoader::{GetProcAddress, LoadLibraryW},
     },
     core::GUID,
@@ -42,20 +42,26 @@ impl WlanApi {
         if m.is_null() {
             return None;
         }
-        Some(Self {
-            open_handle: unsafe { proc(m, c"WlanOpenHandle") }?,
-            close_handle: unsafe { proc(m, c"WlanCloseHandle") }?,
-            enum_interfaces: unsafe { proc(m, c"WlanEnumInterfaces") }?,
-            query_interface: unsafe { proc(m, c"WlanQueryInterface") }?,
-            free_memory: unsafe { proc(m, c"WlanFreeMemory") }?,
-            get_available_network_list: unsafe { proc(m, c"WlanGetAvailableNetworkList") }?,
-            scan: unsafe { proc(m, c"WlanScan") }?,
-            delete_profile: unsafe { proc(m, c"WlanDeleteProfile") }?,
-            connect: unsafe { proc(m, c"WlanConnect") }?,
-            set_profile: unsafe { proc(m, c"WlanSetProfile") }?,
-            set_interface: unsafe { proc(m, c"WlanSetInterface") }?,
-            disconnect: unsafe { proc(m, c"WlanDisconnect") }?,
-        })
+        let loaded = (|| -> Option<Self> {
+            Some(Self {
+                open_handle: unsafe { proc(m, c"WlanOpenHandle") }?,
+                close_handle: unsafe { proc(m, c"WlanCloseHandle") }?,
+                enum_interfaces: unsafe { proc(m, c"WlanEnumInterfaces") }?,
+                query_interface: unsafe { proc(m, c"WlanQueryInterface") }?,
+                free_memory: unsafe { proc(m, c"WlanFreeMemory") }?,
+                get_available_network_list: unsafe { proc(m, c"WlanGetAvailableNetworkList") }?,
+                scan: unsafe { proc(m, c"WlanScan") }?,
+                delete_profile: unsafe { proc(m, c"WlanDeleteProfile") }?,
+                connect: unsafe { proc(m, c"WlanConnect") }?,
+                set_profile: unsafe { proc(m, c"WlanSetProfile") }?,
+                set_interface: unsafe { proc(m, c"WlanSetInterface") }?,
+                disconnect: unsafe { proc(m, c"WlanDisconnect") }?,
+            })
+        })();
+        if loaded.is_none() {
+            unsafe { FreeLibrary(m) };
+        }
+        loaded
     }
 }
 

@@ -2929,18 +2929,33 @@ fn is_shell_folder_target(s: &str) -> bool {
     low == "shell:mycomputerfolder" || low.starts_with("::{") || low.starts_with("/select,")
 }
 
+fn strip_outer_quotes(s: &str) -> &str {
+    let s = s.trim();
+    if s.len() >= 2 && s.starts_with('"') && s.ends_with('"') {
+        &s[1..s.len() - 1]
+    } else {
+        s
+    }
+}
+
+fn format_folder_arg(target: &str) -> String {
+    let trimmed = target.trim();
+    if trimmed.eq_ignore_ascii_case("shell:MyComputerFolder") || trimmed.starts_with("::{") {
+        String::new()
+    } else if let Some(rest) = trimmed.get(..8).filter(|p| p.eq_ignore_ascii_case("/select,")).and_then(|_| trimmed.get(8..)) {
+        let path = strip_outer_quotes(rest);
+        format!("/select,{}", winrust_common::launch::quote_arg(path))
+    } else {
+        winrust_common::launch::quote_arg(strip_outer_quotes(trimmed))
+    }
+}
+
 /// Opens a folder/drive/selection in `rust-explorer.exe` (unelevated) on Server Core or when installed,
 /// otherwise falls back to stock `explorer.exe`.
 unsafe fn open_folder(target: &str) {
     let trimmed = target.trim();
     if let Some(rx) = winrust_common::file_manager() {
-        let arg = if trimmed.eq_ignore_ascii_case("shell:MyComputerFolder") || trimmed.starts_with("::{") {
-            String::new()
-        } else if trimmed.starts_with("/select,") {
-            trimmed.to_string()
-        } else {
-            format!("\"{trimmed}\"")
-        };
+        let arg = format_folder_arg(trimmed);
         if winrust_common::launch::program_with_args(&rx.to_string_lossy(), &arg, None) {
             return;
         }
@@ -2956,16 +2971,13 @@ unsafe fn open_unelevated_shell(target: &str) {
     if clean.is_empty() {
         return;
     }
+    let cmd = format!("cmd.exe /c start \"\" {}", winrust_common::launch::quote_arg(&clean));
     if is_web_url(&clean) || !winrust_common::proc::is_stock_explorer() {
-        let cmd = format!("cmd.exe /c start \"\" \"{clean}\"");
-        if !winrust_common::launch::as_session_user_cmd(&cmd, None) {
-            let _ = Command::new("cmd.exe").args(["/c", "start", "", &clean]).creation_flags(NO_WINDOW).spawn();
-        }
+        let _ = winrust_common::launch::unelevated_cmd(&cmd, None);
         return;
     }
     if Command::new("explorer.exe").arg(&clean).spawn().is_err() {
-        let cmd = format!("cmd.exe /c start \"\" \"{clean}\"");
-        let _ = winrust_common::launch::as_session_user_cmd(&cmd, None);
+        let _ = winrust_common::launch::unelevated_cmd(&cmd, None);
     }
 }
 
@@ -4380,5 +4392,15 @@ mod restore_rect_tests {
         assert!(super::is_shell_folder_target("::{20D04FE0-3AEA-1069-A2D8-08002B30309D}"));
         assert!(super::is_shell_folder_target(r#"/select,"C:\file.txt""#));
         assert!(!super::is_shell_folder_target(r"C:\Users"));
+    }
+
+    #[test]
+    fn format_folder_arg_escapes_drive_roots_spaces_and_quotes() {
+        assert_eq!(super::format_folder_arg(r"C:\"), r#""C:\\""#);
+        assert_eq!(super::format_folder_arg(r"C:\Program Files\"), r#""C:\Program Files\\""#);
+        assert_eq!(super::format_folder_arg(r#"C:\dir with "quotes""#), r#""C:\dir with \"quotes\"""#);
+        assert_eq!(super::format_folder_arg(r#"/select,"C:\""#), r#"/select,"C:\\""#);
+        assert_eq!(super::format_folder_arg(r#"/select,"C:\Program Files\file.txt""#), r#"/select,"C:\Program Files\file.txt""#);
+        assert_eq!(super::format_folder_arg("shell:MyComputerFolder"), "");
     }
 }
